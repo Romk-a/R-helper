@@ -706,28 +706,26 @@
   const TOOLTIP_GAP = 8;    // от якоря до подсказки
   const TOOLTIP_MARGIN = 8; // от подсказки до края окна
 
-  // Ставит подсказку рядом с якорем так, чтобы она целиком помещалась в окне.
-  // anchorRect — прямоугольник якоря в координатах окна верхнего документа.
-  // Подсказка уже должна быть в DOM: нужен её размер. Порядок мест: справа от якоря,
-  // слева, под ним, над ним; по вертикали и горизонтали — сдвиг внутрь окна.
-  // Раньше подсказка всегда вставала справа, и у правого края уходила за экран,
-  // сжимаясь в узкую колонку.
+  // Вставляет подсказку в страницу и ставит рядом с якорем так, чтобы она целиком
+  // помещалась в окне. anchorRect — прямоугольник якоря в координатах окна верхнего
+  // документа; его надо замерить ДО вызова, пока подсказки в DOM ещё нет (см. ниже).
+  // Порядок мест: справа от якоря, слева, под ним, над ним; по вертикали и
+  // горизонтали — сдвиг внутрь окна. Раньше подсказка всегда вставала справа,
+  // и у правого края уходила за экран, сжимаясь в узкую колонку.
   function placeTooltip(tooltip, anchorRect) {
+    // Подсказка встаёт в угол окна ещё до вставки. Вставленная без координат, она
+    // оказывалась в самом низу страницы, у окна появлялась полоса прокрутки,
+    // центрированный редактор Confluence съезжал влево на половину её ширины (~7,7 px),
+    // и ячейка, замеренная в этот момент, давала подсказку вплотную к себе.
+    // В угол — ещё и потому, что у края absolute-блок сжимается и мерить его там нельзя.
+    tooltip.style.left = window.scrollX + "px";
+    tooltip.style.top = window.scrollY + "px";
+    if (!tooltip.isConnected) document.body.appendChild(tooltip);
+
     const viewW = document.documentElement.clientWidth;
     const viewH = document.documentElement.clientHeight;
     const clamp = (value, size, limit) =>
       Math.max(TOOLTIP_MARGIN, Math.min(value, limit - TOOLTIP_MARGIN - size));
-
-    // Сначала в угол: у края absolute-блок сжимается по ширине и мерить его там нельзя.
-    // Заодно узнаём, куда угол попал на самом деле: координаты absolute-блока считаются
-    // от его контейнера, а у страниц Confluence он бывает сдвинут относительно окна
-    // (подсказка уезжала влево на ~8 px: справа от ячейки — вплотную, слева — с двойным
-    // зазором). Сдвиг (dx, dy) вычитаем из итоговых координат.
-    tooltip.style.left = window.scrollX + "px";
-    tooltip.style.top = window.scrollY + "px";
-    const parked = tooltip.getBoundingClientRect();
-    const dx = parked.left;
-    const dy = parked.top;
     const w = tooltip.offsetWidth;
     const h = tooltip.offsetHeight;
 
@@ -746,8 +744,8 @@
         : clamp(anchorRect.top - TOOLTIP_GAP - h, h, viewH);
     }
 
-    tooltip.style.left = left - dx + window.scrollX + "px";
-    tooltip.style.top = top - dy + window.scrollY + "px";
+    tooltip.style.left = left + window.scrollX + "px";
+    tooltip.style.top = top + window.scrollY + "px";
   }
 
   // ===== Export =====

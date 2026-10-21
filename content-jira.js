@@ -73,7 +73,7 @@
         jiraBase: JIRA_BASE,
       });
 
-      document.body.appendChild(tooltip);
+      // Ссылку меряем до вставки подсказки — placeTooltip() вставит её сам (см. там почему)
       R.placeTooltip(tooltip, link.getBoundingClientRect());
       currentTooltip = tooltip;
 

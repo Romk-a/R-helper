@@ -223,7 +223,7 @@
   }
 
   function mountTooltip(tooltip, cell) {
-    document.body.appendChild(tooltip);
+    // Ячейку меряем до вставки подсказки — placeTooltip() вставит её сам (см. там почему)
     R.placeTooltip(tooltip, getCellViewportRect(cell));
     currentTooltip = tooltip;
 
