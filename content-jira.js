@@ -148,7 +148,7 @@
         body.textContent = "";
         const nfDiv = document.createElement("div");
         nfDiv.className = "rhelper-error";
-        nfDiv.textContent = "Result " + executionKey + " not found for test case " + testCaseKey + ".";
+        nfDiv.textContent = "Выполнение " + executionKey + " для тест-кейса " + testCaseKey + " не найдено.";
         body.appendChild(nfDiv);
         return;
       }

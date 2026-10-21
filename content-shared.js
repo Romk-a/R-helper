@@ -140,9 +140,10 @@
 
   function formatFileSize(bytes) {
     if (bytes == null) return "";
-    if (bytes < 1024) return bytes + " B";
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    if (bytes < 1024) return bytes + " Б";
+    // Дробная часть — через запятую, как принято в русском
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1).replace(".", ",") + " КБ";
+    return (bytes / (1024 * 1024)).toFixed(1).replace(".", ",") + " МБ";
   }
 
   // "2026-09-23T19:12:16.441Z" → "23.09.2026 22:12" (в часовом поясе браузера)
@@ -491,7 +492,7 @@
 
     const closeBtn = document.createElement("button");
     closeBtn.className = "rhelper-popup-close";
-    closeBtn.title = "Close";
+    closeBtn.title = "Закрыть";
     closeBtn.textContent = "\u00d7";
     header.appendChild(closeBtn);
     popup.appendChild(header);
@@ -504,7 +505,7 @@
     const spinnerDiv = document.createElement("div");
     spinnerDiv.className = "rhelper-spinner";
     loadingDiv.appendChild(spinnerDiv);
-    loadingDiv.appendChild(document.createTextNode(" Loading test result..."));
+    loadingDiv.appendChild(document.createTextNode(" Загрузка…"));
     body.appendChild(loadingDiv);
     popup.appendChild(body);
 
@@ -538,7 +539,7 @@
     commentSection.className = "rhelper-popup-section";
     const commentTitle = document.createElement("div");
     commentTitle.className = "rhelper-popup-section-title";
-    commentTitle.textContent = "Comment";
+    commentTitle.textContent = "Комментарий";
     commentSection.appendChild(commentTitle);
     let commentDiv = null;
     if (data.comment) {
@@ -550,7 +551,7 @@
     } else {
       const emptyDiv = document.createElement("div");
       emptyDiv.className = "rhelper-popup-empty";
-      emptyDiv.textContent = "No comment";
+      emptyDiv.textContent = "Комментария нет";
       commentSection.appendChild(emptyDiv);
     }
     body.appendChild(commentSection);
@@ -560,7 +561,7 @@
     attachSection.className = "rhelper-popup-section";
     const attachTitle = document.createElement("div");
     attachTitle.className = "rhelper-popup-section-title";
-    attachTitle.textContent = "Attachments";
+    attachTitle.textContent = "Вложения";
     attachSection.appendChild(attachTitle);
 
     if (data.attachments && data.attachments.length > 0) {
@@ -595,7 +596,7 @@
 
         const btn = document.createElement("button");
         btn.className = "rhelper-attachment-download";
-        btn.textContent = "Download";
+        btn.textContent = "Скачать";
         btn.addEventListener("click", () => {
           sendMessage({
             action: "downloadAttachment",
@@ -631,7 +632,7 @@
     } else {
       const emptyAttDiv = document.createElement("div");
       emptyAttDiv.className = "rhelper-popup-empty";
-      emptyAttDiv.textContent = "No attachments";
+      emptyAttDiv.textContent = "Вложений нет";
       attachSection.appendChild(emptyAttDiv);
     }
     body.appendChild(attachSection);
