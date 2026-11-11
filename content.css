@@ -283,6 +283,20 @@
   display: none;
 }
 
+.rhelper-popup-subtitle-copyable {
+  cursor: pointer;
+}
+
+.rhelper-popup-subtitle-copyable:hover {
+  color: #172b4d;
+}
+
+.rhelper-popup-subtitle-copied::after {
+  content: " ✓ Скопировано";
+  color: #36b37e;
+  white-space: nowrap;
+}
+
 .rhelper-popup-package {
   font-size: 12px;
   color: #6b778c;
@@ -1069,6 +1083,7 @@
   .rhelper-overlay:not([data-theme="light"]) .rhelper-popup-title { color: #e0e0e0; }
   .rhelper-overlay:not([data-theme="light"]) .rhelper-popup-title a { color: #79b8ff; }
   .rhelper-overlay:not([data-theme="light"]) .rhelper-popup-subtitle { color: #a0a0a0; }
+  .rhelper-overlay:not([data-theme="light"]) .rhelper-popup-subtitle-copyable:hover { color: #e0e0e0; }
   .rhelper-overlay:not([data-theme="light"]) .rhelper-popup-package { color: #a0a0a0; }
   .rhelper-overlay:not([data-theme="light"]) .rhelper-popup-close { color: #aaa; }
   .rhelper-overlay:not([data-theme="light"]) .rhelper-popup-close:hover { background: #333; color: #fff; }
@@ -1129,6 +1144,7 @@
 .rhelper-overlay[data-theme="dark"] .rhelper-popup-title { color: #e0e0e0; }
 .rhelper-overlay[data-theme="dark"] .rhelper-popup-title a { color: #79b8ff; }
 .rhelper-overlay[data-theme="dark"] .rhelper-popup-subtitle { color: #a0a0a0; }
+.rhelper-overlay[data-theme="dark"] .rhelper-popup-subtitle-copyable:hover { color: #e0e0e0; }
 .rhelper-overlay[data-theme="dark"] .rhelper-popup-package { color: #a0a0a0; }
 .rhelper-overlay[data-theme="dark"] .rhelper-popup-close { color: #aaa; }
 .rhelper-overlay[data-theme="dark"] .rhelper-popup-close:hover { background: #333; color: #fff; }

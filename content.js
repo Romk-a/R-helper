@@ -314,6 +314,20 @@
     const subtitleDiv = document.createElement("div");
     subtitleDiv.className = "rhelper-popup-subtitle";
     titleBlock.appendChild(subtitleDiv);
+    // Клик по названию тест-кейса копирует его. Текст строки не подменяем на
+    // «Скопировано!»: длинное название занимает несколько строк, и шапка прыгала бы по высоте.
+    let copiedTimer = null;
+    subtitleDiv.addEventListener("click", () => {
+      const name = subtitleDiv.textContent;
+      if (!name) return;
+      navigator.clipboard.writeText(name).then(() => {
+        subtitleDiv.classList.add("rhelper-popup-subtitle-copied");
+        clearTimeout(copiedTimer);
+        copiedTimer = setTimeout(() => {
+          subtitleDiv.classList.remove("rhelper-popup-subtitle-copied");
+        }, 1000);
+      });
+    });
     const packageDiv = document.createElement("div");
     packageDiv.className = "rhelper-popup-package";
     titleBlock.appendChild(packageDiv);
@@ -330,7 +344,11 @@
     }).then((info) => {
       if (!currentPopup || currentPopup !== overlay) return;
       if (info && !info.error) {
-        if (info.name) subtitleDiv.textContent = info.name;
+        if (info.name) {
+          subtitleDiv.textContent = info.name;
+          subtitleDiv.classList.add("rhelper-popup-subtitle-copyable");
+          subtitleDiv.title = "Копировать в буфер";
+        }
         const pkg = info.customFields && info.customFields["Package"];
         if (pkg) {
           const labelSpan = document.createElement("span");
