@@ -1076,6 +1076,149 @@
   color: #bf2600;
 }
 
+/* ===== Запрос входа на редактирование (Confluence 412) ===== */
+.rhelper-edit-req-controls {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rhelper-edit-req-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.rhelper-edit-req-status-text {
+  font-weight: 600;
+  color: #006644;
+}
+
+.rhelper-edit-req-btn {
+  align-self: flex-start;
+  padding: 5px 10px;
+  background: #fff;
+  border: 1px solid #c1c7d0;
+  border-radius: 3px;
+  color: #172b4d;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.rhelper-edit-req-btn:hover:not(:disabled) {
+  background: #ebecf0;
+}
+
+.rhelper-edit-req-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.rhelper-edit-req-btn-primary {
+  background: #0052cc;
+  border-color: #0052cc;
+  color: #fff;
+  font-weight: 600;
+}
+
+.rhelper-edit-req-btn-primary:hover:not(:disabled) {
+  background: #0065ff;
+  border-color: #0065ff;
+}
+
+.rhelper-edit-req-btn-success {
+  background: #00875a;
+  border-color: #00875a;
+  color: #fff;
+  font-weight: 600;
+}
+
+.rhelper-edit-req-btn-success:hover:not(:disabled) {
+  background: #00a36c;
+  border-color: #00a36c;
+}
+
+.rhelper-edit-req-btn-link {
+  background: transparent;
+  border-color: transparent;
+  color: #5e6c84;
+  padding: 4px 6px;
+}
+
+.rhelper-edit-req-btn-link:hover:not(:disabled) {
+  background: rgba(9, 30, 66, 0.08);
+  color: #172b4d;
+}
+
+.rhelper-edit-req-error {
+  font-size: 12px;
+  color: #bf2600;
+}
+
+/* Баннер уведомления у текущих редакторов */
+.rhelper-edit-req-banner {
+  position: fixed;
+  z-index: 999999;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: min(680px, 92vw);
+  padding: 12px 16px;
+  background: #deebff;
+  border: 1px solid #4c9aff;
+  border-left: 4px solid #0052cc;
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(9, 30, 66, 0.28);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  color: #172b4d;
+}
+
+.rhelper-edit-req-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rhelper-edit-req-banner-title {
+  font-weight: 700;
+  color: #0747a6;
+}
+
+.rhelper-edit-req-banner-text {
+  line-height: 1.4;
+}
+
+.rhelper-edit-req-age {
+  color: #5e6c84;
+  font-size: 12px;
+}
+
+.rhelper-edit-req-banner-close {
+  flex: none;
+  padding: 5px 10px;
+  background: transparent;
+  border: 1px solid #4c9aff;
+  border-radius: 3px;
+  color: #0747a6;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rhelper-edit-req-banner-close:hover {
+  background: #b3d4ff;
+}
+
 /* ===== Dark theme adaptation ===== */
 @media (prefers-color-scheme: dark) {
   .rhelper-overlay:not([data-theme="light"]) .rhelper-popup { background: #1e1e1e; color: #e0e0e0; }
@@ -1136,6 +1279,11 @@
   .rhelper-limit-toast:not([data-theme="light"]) { background: #2a2418; border-color: #7a5c00; border-left-color: #ffab00; color: #e0e0e0; }
   .rhelper-limit-toast:not([data-theme="light"]) .rhelper-limit-toast-btn { border-color: #7a5c00; color: #ffc400; }
   .rhelper-limit-toast:not([data-theme="light"]) .rhelper-limit-toast-btn:hover { background: #3d3420; }
+  .rhelper-edit-req-banner:not([data-theme="light"]) { background: #1c2d41; border-color: #2684ff; border-left-color: #4c9aff; color: #e0e0e0; }
+  .rhelper-edit-req-banner:not([data-theme="light"]) .rhelper-edit-req-banner-title { color: #79b8ff; }
+  .rhelper-edit-req-banner:not([data-theme="light"]) .rhelper-edit-req-age { color: #a0b3c6; }
+  .rhelper-edit-req-banner:not([data-theme="light"]) .rhelper-edit-req-banner-close { border-color: #4c9aff; color: #79b8ff; }
+  .rhelper-edit-req-banner:not([data-theme="light"]) .rhelper-edit-req-banner-close:hover { background: #243b55; }
 }
 
 /* Forced dark theme */
@@ -1197,6 +1345,11 @@
 .rhelper-limit-toast[data-theme="dark"] { background: #2a2418; border-color: #7a5c00; border-left-color: #ffab00; color: #e0e0e0; }
 .rhelper-limit-toast[data-theme="dark"] .rhelper-limit-toast-btn { border-color: #7a5c00; color: #ffc400; }
 .rhelper-limit-toast[data-theme="dark"] .rhelper-limit-toast-btn:hover { background: #3d3420; }
+.rhelper-edit-req-banner[data-theme="dark"] { background: #1c2d41; border-color: #2684ff; border-left-color: #4c9aff; color: #e0e0e0; }
+.rhelper-edit-req-banner[data-theme="dark"] .rhelper-edit-req-banner-title { color: #79b8ff; }
+.rhelper-edit-req-banner[data-theme="dark"] .rhelper-edit-req-age { color: #a0b3c6; }
+.rhelper-edit-req-banner[data-theme="dark"] .rhelper-edit-req-banner-close { border-color: #4c9aff; color: #79b8ff; }
+.rhelper-edit-req-banner[data-theme="dark"] .rhelper-edit-req-banner-close:hover { background: #243b55; }
 
 /* ===== Flash animation for scrollToCell ===== */
 @keyframes rhelper-flash-anim {

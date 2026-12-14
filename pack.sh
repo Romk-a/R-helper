@@ -83,6 +83,7 @@ SHARED_FILES=(
     background.js
     content-shared.js
     content.js
+    content-edit-request.js
     content-jira.js
     content.css
     popup.html

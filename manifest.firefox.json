@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "R-Helper",
-  "version": "2.6.4",
+  "version": "2.7.0",
   "description": "Preview Zephyr Scale test results directly on Confluence pages",
-  "permissions": ["activeTab", "downloads", "storage", "unlimitedStorage", "scripting", "alarms"],
+  "permissions": ["activeTab", "downloads", "storage", "unlimitedStorage", "scripting", "alarms", "notifications"],
   "optional_host_permissions": ["*://*/*"],
   "background": {
     "scripts": ["background.js"]
