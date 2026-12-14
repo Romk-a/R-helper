@@ -10,6 +10,9 @@
   const REQUEST_TTL_MS = 10 * 60 * 1000; // 10 мин — актуальность запроса
   const STALE_CLEANUP_MS = 60 * 60 * 1000; // 1 час — порог автоочистки зависших ключей
   const REMIND_COOLDOWN_MS = 120 * 1000; // 120 с между повторными напоминаниями
+  const FETCH_TIMEOUT_MS = 10000;
+  const CLEANUP_TIMEOUT_MS = 4000;
+  const MAX_POLL_FAILURES = 8;
   const LIMIT_REACHED_SELECTOR = 'span[class="collab.edit.user.limit.reached"]';
   const TITLE_PREFIX = "🔔 [Запрос входа] ";
   const SLOT_FREE_TITLE_PREFIX = "✅ [Слот свободен] ";
@@ -41,19 +44,36 @@
     return `rhelper_edit_req_cooldown_${pageId}`;
   }
 
+  const sentTsByPage = new Map();
+
+  function getLastSentTs(pageId) {
+    return pageId ? sentTsByPage.get(pageId) || 0 : 0;
+  }
+
   function getSavedCooldownTs(pageId) {
+    if (!pageId) return 0;
+    const memTs = sentTsByPage.get(pageId) || 0;
+    let storedTs = 0;
     try {
       const raw = Number(localStorage.getItem(cooldownStorageKey(pageId)));
-      return Number.isFinite(raw) ? raw : 0;
-    } catch {
-      return 0;
-    }
+      if (Number.isFinite(raw)) storedTs = raw;
+    } catch {}
+    return Math.max(memTs, storedTs);
   }
 
   function saveCooldownTs(pageId, ts) {
-    lastSentTs = ts;
+    if (!pageId) return;
+    sentTsByPage.set(pageId, ts);
     try {
       localStorage.setItem(cooldownStorageKey(pageId), String(ts));
+    } catch {}
+  }
+
+  function clearCooldownTs(pageId) {
+    if (!pageId) return;
+    sentTsByPage.delete(pageId);
+    try {
+      localStorage.removeItem(cooldownStorageKey(pageId));
     } catch {}
   }
 
@@ -70,57 +90,160 @@
     "X-Atlassian-Token": "no-check",
   };
 
-  async function upsertMyRequest(ctx) {
+  function isTimeoutError(err) {
+    return !!(err && (err.name === "AbortError" || err.name === "TimeoutError"));
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+    if (timeoutMs <= 0 || options.keepalive) {
+      return fetch(url, options);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function isJsonResponse(res) {
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    return !res.redirected && contentType.includes("application/json");
+  }
+
+  async function parseJsonResponse(res) {
+    if (!isJsonResponse(res)) {
+      throw new Error("сессия истекла или сервер вернул не JSON");
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      throw new Error("некорректный JSON в ответе сервера");
+    }
+    if (!data || typeof data !== "object") {
+      throw new Error("некорректный ответ сервера");
+    }
+    return data;
+  }
+
+  async function postProperty(baseUrl, key, payload) {
+    return fetchWithTimeout(baseUrl, {
+      method: "POST",
+      credentials: "include",
+      headers: API_HEADERS,
+      body: JSON.stringify({ key, value: payload }),
+    });
+  }
+
+  async function putProperty(keyUrl, key, payload, versionNumber) {
+    return fetchWithTimeout(keyUrl, {
+      method: "PUT",
+      credentials: "include",
+      headers: API_HEADERS,
+      body: JSON.stringify({
+        key,
+        value: payload,
+        version: { number: versionNumber },
+      }),
+    });
+  }
+
+  async function upsertMyRequest(ctx, attemptTs) {
     const key = buildPropKey(ctx.remoteUser);
     const baseUrl = `/rest/api/content/${encodeURIComponent(ctx.pageId)}/property`;
     const keyUrl = `${baseUrl}/${encodeURIComponent(key)}`;
     const payload = {
       user: ctx.remoteUser,
       fullName: ctx.fullName,
-      ts: Date.now(),
+      ts: attemptTs,
     };
 
-    const getRes = await fetch(keyUrl, { credentials: "include" });
+    const getRes = await fetchWithTimeout(keyUrl, { credentials: "include" });
     if (getRes.ok) {
-      const existing = await getRes.json();
+      const existing = await parseJsonResponse(getRes);
       const nextVersion = (existing && existing.version && existing.version.number ? existing.version.number : 1) + 1;
-      const putRes = await fetch(keyUrl, {
-        method: "PUT",
-        credentials: "include",
-        headers: API_HEADERS,
-        body: JSON.stringify({
-          key,
-          value: payload,
-          version: { number: nextVersion },
-        }),
-      });
-      if (!putRes.ok) throw new Error(`HTTP ${putRes.status}`);
-      return payload;
+      const putRes = await putProperty(keyUrl, key, payload, nextVersion);
+      if (putRes.ok) return payload;
+
+      // Ключ могли удалить между GET и PUT (очистка старого) — одна попытка POST
+      if (putRes.status === 404) {
+        const postRes = await postProperty(baseUrl, key, payload);
+        if (!postRes.ok) throw new Error(`HTTP ${postRes.status}`);
+        return payload;
+      }
+
+      // Конфликт версий — один раз перечитываем версию и повторяем PUT
+      if (putRes.status === 409) {
+        const retryGet = await fetchWithTimeout(keyUrl, { credentials: "include" });
+        if (retryGet.ok) {
+          const fresh = await parseJsonResponse(retryGet);
+          const freshVersion = (fresh && fresh.version && fresh.version.number ? fresh.version.number : 1) + 1;
+          const retryPut = await putProperty(keyUrl, key, payload, freshVersion);
+          if (!retryPut.ok) throw new Error(`HTTP ${retryPut.status}`);
+          return payload;
+        }
+        if (retryGet.status === 404) {
+          const postRes = await postProperty(baseUrl, key, payload);
+          if (!postRes.ok) throw new Error(`HTTP ${postRes.status}`);
+          return payload;
+        }
+        throw new Error(`HTTP ${retryGet.status}`);
+      }
+
+      throw new Error(`HTTP ${putRes.status}`);
     }
 
     if (getRes.status === 404) {
-      const postRes = await fetch(baseUrl, {
-        method: "POST",
-        credentials: "include",
-        headers: API_HEADERS,
-        body: JSON.stringify({ key, value: payload }),
-      });
-      if (!postRes.ok) throw new Error(`HTTP ${postRes.status}`);
-      return payload;
+      const postRes = await postProperty(baseUrl, key, payload);
+      if (postRes.ok) return payload;
+
+      // Параллельно создали ключ (например, во второй вкладке) — один раз читаем версию и делаем PUT
+      if (postRes.status === 409) {
+        const retryGet = await fetchWithTimeout(keyUrl, { credentials: "include" });
+        if (!retryGet.ok) throw new Error(`HTTP ${retryGet.status}`);
+        const fresh = await parseJsonResponse(retryGet);
+        const freshVersion = (fresh && fresh.version && fresh.version.number ? fresh.version.number : 1) + 1;
+        const retryPut = await putProperty(keyUrl, key, payload, freshVersion);
+        if (!retryPut.ok) throw new Error(`HTTP ${retryPut.status}`);
+        return payload;
+      }
+
+      throw new Error(`HTTP ${postRes.status}`);
     }
 
     throw new Error(`HTTP ${getRes.status}`);
   }
 
-  async function deleteProperty(pageId, key, { keepalive = false } = {}) {
+  async function deleteOwnRequestIfMatches(pageId, key, attemptTs) {
+    const keyUrl = `/rest/api/content/${encodeURIComponent(pageId)}/property/${encodeURIComponent(key)}`;
+    try {
+      const res = await fetchWithTimeout(keyUrl, { credentials: "include" }, CLEANUP_TIMEOUT_MS);
+      if (!res.ok || !isJsonResponse(res)) return;
+      const existing = await parseJsonResponse(res);
+      const val = existing && existing.value;
+      if (val && typeof val.ts === "number" && val.ts === attemptTs) {
+        await deleteProperty(pageId, key, { timeoutMs: CLEANUP_TIMEOUT_MS });
+      }
+    } catch {
+      // редкий cleanup-путь — ошибки игнорируем
+    }
+  }
+
+  async function deleteProperty(pageId, key, { keepalive = false, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
     const url = `/rest/api/content/${encodeURIComponent(pageId)}/property/${encodeURIComponent(key)}`;
     try {
-      await fetch(url, {
-        method: "DELETE",
-        credentials: "include",
-        headers: { "X-Atlassian-Token": "no-check" },
-        keepalive,
-      });
+      await fetchWithTimeout(
+        url,
+        {
+          method: "DELETE",
+          credentials: "include",
+          headers: { "X-Atlassian-Token": "no-check" },
+          keepalive,
+        },
+        keepalive ? 0 : timeoutMs
+      );
     } catch {
       // игнорируем сетевые ошибки при очистке
     }
@@ -128,9 +251,9 @@
 
   async function fetchEditRequests(pageId, currentUser) {
     const url = `/rest/api/content/${encodeURIComponent(pageId)}/property?limit=50`;
-    const res = await fetch(url, { credentials: "include" });
-    if (!res.ok) return { active: [], staleKeys: [] };
-    const data = await res.json();
+    const res = await fetchWithTimeout(url, { credentials: "include" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await parseJsonResponse(res);
     const results = Array.isArray(data && data.results) ? data.results : [];
     const now = Date.now();
     const active = [];
@@ -164,17 +287,31 @@
   // ===== Сторона запрашивающего (кнопка в AUI-флаге 412 + ожидание слота) =====
 
   let myRequestActive = false;
-  let lastSentTs = 0;
   let slotPollTimer = null;
-  let slotPollInFlight = false;
+  let slotPollInFlight = null;
   let slotFreeNotified = false;
+  let reqState = "idle"; // "idle" | "waiting" | "expired" | "slot_free"
+  let reqBusy = false;
+  let reqError = null;
+  let isRemindSent = false;
+  let cooldownTimer = null;
+  let activeFlagView = null;
+  let requestEpoch = 0;
+  let sendInFlight = null;
 
   function stopSlotPolling() {
     if (slotPollTimer) {
       clearInterval(slotPollTimer);
       slotPollTimer = null;
     }
-    slotPollInFlight = false;
+    slotPollInFlight = null;
+  }
+
+  function stopCooldown() {
+    if (cooldownTimer) {
+      clearInterval(cooldownTimer);
+      cooldownTimer = null;
+    }
   }
 
   function clearSlotFreeState(pageId) {
@@ -188,12 +325,325 @@
     }
   }
 
-  function enhanceLimitFlag(spanEl) {
-    const messageEl = spanEl.closest(".aui-message");
-    if (!messageEl || messageEl.querySelector(".rhelper-edit-req-controls")) return;
+  function getCooldownLeftSec(pageId) {
+    const ts = getSavedCooldownTs(pageId);
+    if (!ts) return 0;
+    return Math.max(0, Math.ceil((ts + REMIND_COOLDOWN_MS - Date.now()) / 1000));
+  }
 
+  function isFlagElementVisible(flagEl, fallbackEl) {
+    const target = flagEl || fallbackEl;
+    if (!target || !target.isConnected) return false;
+    if (flagEl) {
+      if (flagEl.hidden) return false;
+      if (flagEl.getAttribute("aria-hidden") === "true") return false;
+    }
+    if (target.getClientRects().length === 0) return false;
+    if (getComputedStyle(target).visibility === "hidden") return false;
+    return true;
+  }
+
+  function isActiveFlagAlive() {
+    if (!activeFlagView || !activeFlagView.controls.isConnected) return false;
+    return isFlagElementVisible(activeFlagView.flagEl, activeFlagView.controls);
+  }
+
+  function detachFlagView() {
+    activeFlagView = null;
+    stopCooldown();
+  }
+
+  function renderActiveFlag() {
+    if (!isActiveFlagAlive()) {
+      detachFlagView();
+      return;
+    }
+
+    const view = activeFlagView;
+    const currentPageId = getPageContext().pageId;
+    const cooldownLeft = getCooldownLeftSec(currentPageId);
+    if (cooldownLeft <= 0) {
+      stopCooldown();
+    }
+
+    if (reqState === "idle") {
+      view.requestBtn.hidden = false;
+      view.statusLine.hidden = true;
+      if (reqBusy) {
+        view.requestBtn.disabled = true;
+        view.requestBtn.textContent = "Запросить вход на редактирование";
+      } else if (cooldownLeft > 0) {
+        view.requestBtn.disabled = true;
+        view.requestBtn.textContent = `Запросить вход на редактирование (${formatCooldown(cooldownLeft)})`;
+      } else {
+        view.requestBtn.disabled = false;
+        view.requestBtn.textContent = "Запросить вход на редактирование";
+      }
+    } else if (reqState === "waiting" || reqState === "expired") {
+      view.requestBtn.hidden = true;
+      view.statusLine.hidden = false;
+      view.openEditorBtn.hidden = true;
+      view.remindBtn.hidden = false;
+      view.cancelBtn.hidden = false;
+      view.cancelBtn.disabled = reqBusy;
+      if (reqState === "expired") {
+        view.statusText.textContent = "Время ожидания истекло — нажмите «Напомнить», чтобы продолжить";
+      } else {
+        view.statusText.textContent = isRemindSent
+          ? "Напоминание отправлено · Ждём свободный слот…"
+          : "Запрос отправлен · Ждём свободный слот…";
+      }
+      if (reqBusy) {
+        view.remindBtn.disabled = true;
+        view.remindBtn.textContent = "Напомнить";
+      } else if (cooldownLeft > 0) {
+        view.remindBtn.disabled = true;
+        view.remindBtn.textContent = `Напомнить (${formatCooldown(cooldownLeft)})`;
+      } else {
+        view.remindBtn.disabled = false;
+        view.remindBtn.textContent = "Напомнить";
+      }
+    } else if (reqState === "slot_free") {
+      view.requestBtn.hidden = true;
+      view.statusLine.hidden = false;
+      view.statusText.textContent = "Слот освободился! Можно заходить";
+      view.remindBtn.hidden = true;
+      view.cancelBtn.hidden = true;
+      view.openEditorBtn.hidden = false;
+      view.openEditorBtn.disabled = false;
+    }
+
+    if (reqError) {
+      view.errorEl.textContent = reqError;
+      view.errorEl.hidden = false;
+    } else {
+      view.errorEl.textContent = "";
+      view.errorEl.hidden = true;
+    }
+  }
+
+  function ensureCooldownTimer() {
+    if (!isActiveFlagAlive() || reqState === "slot_free") {
+      stopCooldown();
+      return;
+    }
+    const currentPageId = getPageContext().pageId;
+    if (getCooldownLeftSec(currentPageId) <= 0) {
+      stopCooldown();
+      return;
+    }
+    if (!cooldownTimer) {
+      cooldownTimer = setInterval(renderActiveFlag, 1000);
+    }
+  }
+
+  async function checkSlotAvailable() {
+    if (slotPollInFlight || !myRequestActive) return;
+    const currentCtx = getPageContext();
+    if (!currentCtx.pageId) return;
+
+    // Прекращаем опрос, если вышло время жизни запроса
+    const sentTs = getLastSentTs(currentCtx.pageId);
+    if (sentTs && Date.now() - sentTs > REQUEST_TTL_MS) {
+      stopSlotPolling();
+      reqState = "expired";
+      renderActiveFlag();
+      return;
+    }
+
+    const pollToken = Symbol();
+    slotPollInFlight = pollToken;
+    try {
+      const res = await fetchWithTimeout(
+        `/rest/tinymce/1/content/${encodeURIComponent(currentCtx.pageId)}.json?_=${Date.now()}`,
+        { credentials: "include" }
+      );
+      if (slotPollInFlight !== pollToken || !myRequestActive || !slotPollTimer) return;
+      if (res.ok && isJsonResponse(res)) {
+        let data = null;
+        try {
+          data = await parseJsonResponse(res);
+        } catch {
+          data = null;
+        }
+        if (slotPollInFlight !== pollToken || !myRequestActive || !slotPollTimer) return;
+        if (!data) return;
+
+        // Слот освободился — останавливаем опрос, сбрасываем кулдаун и снимаем свой запрос с редакторов
+        stopSlotPolling();
+        stopCooldown();
+        myRequestActive = false;
+        reqState = "slot_free";
+        reqError = null;
+        clearCooldownTs(currentCtx.pageId);
+        try { sessionStorage.removeItem(sessionMarkerKey(currentCtx.pageId)); } catch {}
+        deleteProperty(currentCtx.pageId, buildPropKey(currentCtx.remoteUser), { keepalive: true, timeoutMs: 0 });
+
+        slotFreeNotified = true;
+        setTitlePrefix(SLOT_FREE_TITLE_PREFIX);
+        R.sendMessage({
+          action: "showSlotFreeNotification",
+          pageId: currentCtx.pageId,
+          pageTitle: currentCtx.pageTitle,
+        }).catch(() => {});
+        renderActiveFlag();
+      }
+    } catch {
+      // сетевую ошибку игнорируем, попробуем на следующем тике
+    } finally {
+      if (slotPollInFlight === pollToken) slotPollInFlight = null;
+    }
+  }
+
+  function startSlotPolling() {
+    stopSlotPolling();
+    slotPollTimer = setInterval(checkSlotAvailable, SLOT_POLL_INTERVAL_MS);
+  }
+
+  async function sendRequest(isRemind) {
+    if (sendInFlight) return;
+    const attempt = Symbol();
+    sendInFlight = attempt;
+    const myEpoch = ++requestEpoch;
+    const attemptTs = Date.now();
+    const currentCtx = getPageContext();
+
+    // Во время отправки держим поллинг остановленным, чтобы тик 200 OK не обогнал upsert
+    stopSlotPolling();
+    reqBusy = true;
+    reqError = null;
+    renderActiveFlag();
+
+    try {
+      await upsertMyRequest(currentCtx, attemptTs);
+
+      if (myEpoch !== requestEpoch) {
+        if (!myRequestActive && sendInFlight === attempt && currentCtx.pageId && currentCtx.remoteUser) {
+          deleteOwnRequestIfMatches(currentCtx.pageId, buildPropKey(currentCtx.remoteUser), attemptTs);
+        }
+        return;
+      }
+
+      clearSlotFreeState(currentCtx.pageId);
+      myRequestActive = true;
+      saveCooldownTs(currentCtx.pageId, attemptTs);
+      try { sessionStorage.setItem(sessionMarkerKey(currentCtx.pageId), "1"); } catch {}
+
+      reqState = "waiting";
+      isRemindSent = isRemind;
+      reqBusy = false;
+      ensureCooldownTimer();
+      renderActiveFlag();
+      startSlotPolling();
+    } catch (err) {
+      if (myEpoch !== requestEpoch) {
+        if (!myRequestActive && sendInFlight === attempt && currentCtx.pageId && currentCtx.remoteUser) {
+          deleteOwnRequestIfMatches(currentCtx.pageId, buildPropKey(currentCtx.remoteUser), attemptTs);
+        }
+        return;
+      }
+
+      const reason = isTimeoutError(err) ? "превышено время ожидания" : err.message;
+      reqBusy = false;
+      reqError = `Не удалось отправить запрос (${reason})`;
+
+      // Если это было напоминание поверх активного ожидания — возвращаем опрос слота
+      if (myRequestActive && currentCtx.pageId) {
+        const prevSentTs = getLastSentTs(currentCtx.pageId);
+        if (!prevSentTs || Date.now() - prevSentTs <= REQUEST_TTL_MS) {
+          startSlotPolling();
+        } else {
+          reqState = "expired";
+        }
+      }
+
+      ensureCooldownTimer();
+      renderActiveFlag();
+    } finally {
+      if (sendInFlight === attempt) sendInFlight = null;
+    }
+  }
+
+  async function cancelRequest({ silent = false } = {}) {
+    requestEpoch++;
+    stopSlotPolling();
+    stopCooldown();
+    const currentCtx = getPageContext();
+    clearSlotFreeState(currentCtx.pageId);
+    const hadRequest = myRequestActive;
+    myRequestActive = false;
+    try {
+      if (currentCtx.pageId) sessionStorage.removeItem(sessionMarkerKey(currentCtx.pageId));
+    } catch {}
+
+    if (silent) {
+      reqState = "idle";
+      reqBusy = false;
+      reqError = null;
+      if (hadRequest && currentCtx.pageId && currentCtx.remoteUser) {
+        await deleteProperty(currentCtx.pageId, buildPropKey(currentCtx.remoteUser));
+      }
+      return;
+    }
+
+    reqBusy = true;
+    reqError = null;
+    renderActiveFlag();
+    if (hadRequest && currentCtx.pageId && currentCtx.remoteUser) {
+      await deleteProperty(currentCtx.pageId, buildPropKey(currentCtx.remoteUser));
+    }
+    reqState = "idle";
+    reqBusy = false;
+    ensureCooldownTimer();
+    renderActiveFlag();
+  }
+
+  function closeActiveFlag() {
+    const view = activeFlagView;
+    detachFlagView();
+    if (!view) return;
+    const closeBtn = view.messageEl.querySelector(".aui-close-button");
+    if (closeBtn) {
+      closeBtn.click();
+    } else if (view.flagEl) {
+      view.flagEl.remove();
+    }
+  }
+
+  function openEditorNow() {
+    const currentCtx = getPageContext();
+    reqState = "idle";
+    reqError = null;
+    clearSlotFreeState(currentCtx.pageId);
+    closeActiveFlag();
+    const editLink = document.getElementById("editPageLink");
+    if (editLink) {
+      editLink.click();
+    } else if (currentCtx.pageId) {
+      location.href = `/pages/editpage.action?pageId=${encodeURIComponent(currentCtx.pageId)}`;
+    }
+  }
+
+  function handleActiveFlagClose(view) {
+    if (activeFlagView !== view) return;
+    requestEpoch++;
+    detachFlagView();
+    if (myRequestActive) {
+      cancelRequest({ silent: true });
+    } else {
+      reqState = "idle";
+      reqBusy = false;
+      reqError = null;
+      clearSlotFreeState(getPageContext().pageId);
+    }
+  }
+
+  function mountLimitFlag(spanEl, messageEl) {
     const ctx = getPageContext();
     if (!ctx.pageId || !ctx.remoteUser) return;
+
+    const existingControls = messageEl.querySelector(".rhelper-edit-req-controls");
+    if (existingControls) existingControls.remove();
 
     const controls = document.createElement("div");
     controls.className = "rhelper-edit-req-controls";
@@ -235,186 +685,56 @@
     controls.append(requestBtn, statusLine, errorEl);
     spanEl.insertAdjacentElement("afterend", controls);
 
-    let cooldownTimer = null;
-
-    function stopCooldown() {
-      if (cooldownTimer) {
-        clearInterval(cooldownTimer);
-        cooldownTimer = null;
-      }
-    }
-
-    function startCooldown(targetBtn, baseLabel) {
-      stopCooldown();
-      const tick = () => {
-        const currentPageId = getPageContext().pageId;
-        const ts = Math.max(lastSentTs, currentPageId ? getSavedCooldownTs(currentPageId) : 0);
-        const left = Math.ceil((ts + REMIND_COOLDOWN_MS - Date.now()) / 1000);
-        if (left <= 0) {
-          stopCooldown();
-          targetBtn.disabled = false;
-          targetBtn.textContent = baseLabel;
-        } else {
-          targetBtn.disabled = true;
-          targetBtn.textContent = `${baseLabel} (${formatCooldown(left)})`;
-        }
-      };
-      tick();
-      cooldownTimer = setInterval(tick, 1000);
-    }
-
-    function applyInitialCooldown() {
-      const ts = Math.max(lastSentTs, getSavedCooldownTs(ctx.pageId));
-      const left = Math.ceil((ts + REMIND_COOLDOWN_MS - Date.now()) / 1000);
-      if (left > 0) {
-        startCooldown(requestBtn, "Запросить вход на редактирование");
-      }
-    }
-
-    async function checkSlotAvailable() {
-      if (slotPollInFlight || !myRequestActive) return;
-      const currentCtx = getPageContext();
-      if (!currentCtx.pageId) return;
-
-      // Прекращаем опрос, если вышло время жизни запроса
-      if (Date.now() - lastSentTs > REQUEST_TTL_MS) {
-        stopSlotPolling();
-        statusText.textContent = "Время ожидания истекло — нажмите «Напомнить», чтобы продолжить";
-        return;
-      }
-
-      slotPollInFlight = true;
-      try {
-        const res = await fetch(
-          `/rest/tinymce/1/content/${encodeURIComponent(currentCtx.pageId)}.json?_=${Date.now()}`,
-          { credentials: "include" }
-        );
-        if (!myRequestActive || !slotPollTimer) return;
-        if (res.ok) {
-          // Слот освободился — останавливаем опрос и снимаем свой запрос с редакторов
-          stopSlotPolling();
-          stopCooldown();
-          myRequestActive = false;
-          try { sessionStorage.removeItem(sessionMarkerKey(currentCtx.pageId)); } catch {}
-          deleteProperty(currentCtx.pageId, buildPropKey(currentCtx.remoteUser));
-
-          statusText.textContent = "Слот освободился! Можно заходить";
-          remindBtn.hidden = true;
-          cancelBtn.hidden = true;
-          openEditorBtn.hidden = false;
-
-          slotFreeNotified = true;
-          setTitlePrefix(SLOT_FREE_TITLE_PREFIX);
-          R.sendMessage({
-            action: "showSlotFreeNotification",
-            pageId: currentCtx.pageId,
-            pageTitle: currentCtx.pageTitle,
-          }).catch(() => {});
-        }
-      } catch {
-        // сетевую ошибку игнорируем, попробуем на следующем тике
-      } finally {
-        slotPollInFlight = false;
-      }
-    }
-
-    function startSlotPolling() {
-      stopSlotPolling();
-      slotPollTimer = setInterval(checkSlotAvailable, SLOT_POLL_INTERVAL_MS);
-    }
-
-    async function sendRequest(isRemind) {
-      errorEl.hidden = true;
-      requestBtn.disabled = true;
-      remindBtn.disabled = true;
-      try {
-        const currentCtx = getPageContext();
-        clearSlotFreeState(currentCtx.pageId);
-        await upsertMyRequest(currentCtx);
-        myRequestActive = true;
-        saveCooldownTs(currentCtx.pageId, Date.now());
-        try { sessionStorage.setItem(sessionMarkerKey(currentCtx.pageId), "1"); } catch {}
-
-        requestBtn.hidden = true;
-        statusLine.hidden = false;
-        openEditorBtn.hidden = true;
-        remindBtn.hidden = false;
-        cancelBtn.hidden = false;
-        statusText.textContent = isRemind
-          ? "Напоминание отправлено · Ждём свободный слот…"
-          : "Запрос отправлен · Ждём свободный слот…";
-        startCooldown(remindBtn, "Напомнить");
-        startSlotPolling();
-      } catch (err) {
-        errorEl.textContent = `Не удалось отправить запрос (${err.message})`;
-        errorEl.hidden = false;
-        requestBtn.disabled = false;
-        remindBtn.disabled = false;
-      }
-    }
-
-    async function cancelRequest() {
-      cancelBtn.disabled = true;
-      stopSlotPolling();
-      stopCooldown();
-      const currentCtx = getPageContext();
-      clearSlotFreeState(currentCtx.pageId);
-      await deleteProperty(currentCtx.pageId, buildPropKey(currentCtx.remoteUser));
-      myRequestActive = false;
-      try { sessionStorage.removeItem(sessionMarkerKey(currentCtx.pageId)); } catch {}
-      cancelBtn.disabled = false;
-      statusLine.hidden = true;
-      requestBtn.hidden = false;
-      requestBtn.disabled = false;
-      requestBtn.textContent = "Запросить вход на редактирование";
-      applyInitialCooldown();
-    }
-
-    function closeFlag() {
-      const closeBtn = messageEl.querySelector(".aui-close-button");
-      if (closeBtn) {
-        closeBtn.click();
-      } else {
-        const flag = messageEl.closest(".aui-flag");
-        if (flag) flag.remove();
-      }
-    }
-
-    function openEditorNow() {
-      const currentCtx = getPageContext();
-      clearSlotFreeState(currentCtx.pageId);
-      closeFlag();
-      const editLink = document.getElementById("editPageLink");
-      if (editLink) {
-        editLink.click();
-      } else if (currentCtx.pageId) {
-        location.href = `/pages/editpage.action?pageId=${encodeURIComponent(currentCtx.pageId)}`;
-      }
-    }
+    const view = {
+      flagEl: messageEl.closest(".aui-flag"),
+      messageEl,
+      controls,
+      requestBtn,
+      statusLine,
+      statusText,
+      openEditorBtn,
+      remindBtn,
+      cancelBtn,
+      errorEl,
+    };
 
     requestBtn.addEventListener("click", () => sendRequest(false));
     remindBtn.addEventListener("click", () => sendRequest(true));
-    cancelBtn.addEventListener("click", cancelRequest);
+    cancelBtn.addEventListener("click", () => cancelRequest());
     openEditorBtn.addEventListener("click", openEditorNow);
 
-    // Если кулдаун ещё не истёк (после закрытия флага, отмены или F5) — блокируем кнопку с таймером
-    applyInitialCooldown();
-
-    // Если пользователь закрыл сам AUI-флаг крестиком — снимаем запрос и уведомление
+    // Явное закрытие активного AUI-флага крестиком снимает запрос и уведомление
     const flagCloseBtn = messageEl.querySelector(".aui-close-button");
     if (flagCloseBtn) {
-      flagCloseBtn.addEventListener("click", () => {
-        if (myRequestActive) {
-          cancelRequest();
-        } else {
-          clearSlotFreeState(getPageContext().pageId);
-        }
-      });
+      flagCloseBtn.addEventListener("click", () => handleActiveFlagClose(view));
     }
+
+    activeFlagView = view;
+    ensureCooldownTimer();
+    renderActiveFlag();
   }
 
   function scanForLimitFlags() {
-    document.querySelectorAll(LIMIT_REACHED_SELECTOR).forEach(enhanceLimitFlag);
+    if (activeFlagView && !isActiveFlagAlive()) {
+      detachFlagView();
+    }
+
+    document.querySelectorAll(LIMIT_REACHED_SELECTOR).forEach((spanEl) => {
+      const flagEl = spanEl.closest(".aui-flag");
+      const messageEl = spanEl.closest(".aui-message");
+      if (!messageEl || !isFlagElementVisible(flagEl, messageEl)) return;
+
+      if (activeFlagView && activeFlagView.messageEl === messageEl) return;
+
+      if (activeFlagView && isActiveFlagAlive()) {
+        // Дубликат 412-флага удаляем напрямую, не трогая активный запрос
+        if (flagEl) flagEl.remove();
+        else messageEl.remove();
+        return;
+      }
+
+      mountLimitFlag(spanEl, messageEl);
+    });
   }
 
   // ===== Сторона текущих редакторов (отслеживание #avatar-list + поллинг) =====
@@ -423,8 +743,11 @@
   let avatarObserver = null;
   let pollTimer = null;
   let pollInFlight = false;
+  let consecutivePollErrors = 0;
+  let failuresUiCleared = false;
+  let emptyOsCleared = false;
   let bannerEl = null;
-  let dismissedSignature = null;
+  let dismissedSnapshot = null;
   let notifiedTsByUser = new Map();
   let originalTitle = null;
 
@@ -481,25 +804,39 @@
     return `rhelper_edit_req_dismissed_${pageId}`;
   }
 
-  function getDismissedSignature(pageId) {
-    if (dismissedSignature) return dismissedSignature;
+  function getDismissedSnapshot(pageId) {
+    if (dismissedSnapshot) return dismissedSnapshot;
+    if (!pageId) return null;
     try {
-      return sessionStorage.getItem(dismissedStorageKey(pageId));
-    } catch {
-      return null;
-    }
+      const raw = sessionStorage.getItem(dismissedStorageKey(pageId));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        dismissedSnapshot = parsed;
+        return dismissedSnapshot;
+      }
+    } catch {}
+    return null;
   }
 
-  function setDismissedSignature(pageId, sig) {
-    dismissedSignature = sig;
+  function setDismissedSnapshot(pageId, snapshot) {
+    dismissedSnapshot = snapshot;
+    if (!pageId) return;
     try {
-      if (sig) sessionStorage.setItem(dismissedStorageKey(pageId), sig);
+      if (snapshot) sessionStorage.setItem(dismissedStorageKey(pageId), JSON.stringify(snapshot));
       else sessionStorage.removeItem(dismissedStorageKey(pageId));
     } catch {}
   }
 
-  function renderBanner(requesters, signature, pageId) {
-    if (getDismissedSignature(pageId) === signature) {
+  function isBannerDismissedFor(pageId, requesters) {
+    if (!requesters || requesters.length === 0) return false;
+    const snapshot = getDismissedSnapshot(pageId);
+    if (!snapshot) return false;
+    return requesters.every((r) => typeof snapshot[r.user] === "number" && snapshot[r.user] >= r.ts);
+  }
+
+  function renderBanner(requesters, pageId) {
+    if (isBannerDismissedFor(pageId, requesters)) {
       removeBanner();
       return;
     }
@@ -529,7 +866,11 @@
     const closeBtn = bannerEl.querySelector(".rhelper-edit-req-banner-close");
     if (closeBtn) {
       closeBtn.addEventListener("click", () => {
-        setDismissedSignature(pageId, signature);
+        const snapshot = {};
+        for (const r of requesters) {
+          snapshot[r.user] = r.ts;
+        }
+        setDismissedSnapshot(pageId, snapshot);
         removeBanner();
       });
     }
@@ -543,14 +884,23 @@
       .replace(/"/g, "&quot;");
   }
 
-  function clearNotificationsAndUi(pageId, { resetDismissed = false } = {}) {
+  function clearNotificationsAndUi(
+    pageId,
+    { resetDismissed = false, forgetNotified = true, forceClearOs = false, onlySenderTab = false } = {}
+  ) {
     removeBanner();
     setTitleAlert(false);
     if (resetDismissed && pageId) {
-      setDismissedSignature(pageId, null);
+      setDismissedSnapshot(pageId, null);
     }
-    if (notifiedTsByUser.size > 0 && pageId) {
-      R.sendMessage({ action: "clearEditRequestNotification", pageId }).catch(() => {});
+    const hadNotified = notifiedTsByUser.size > 0;
+    if (forgetNotified && hadNotified) {
+      notifiedTsByUser.clear();
+    }
+    if (pageId && (hadNotified || forceClearOs)) {
+      const msg = { action: "clearEditRequestNotification", pageId };
+      if (onlySenderTab) msg.onlySenderTab = true;
+      R.sendMessage(msg).catch(() => {});
     }
   }
 
@@ -562,6 +912,8 @@
     pollInFlight = true;
     try {
       const { active, staleKeys } = await fetchEditRequests(ctx.pageId, ctx.remoteUser);
+      consecutivePollErrors = 0;
+      failuresUiCleared = false;
 
       // Подчищаем протухшие ключи (не более 2 за цикл, в фоне)
       for (const staleKey of staleKeys.slice(0, 2)) {
@@ -572,12 +924,14 @@
       if (!pollTimer) return;
 
       if (active.length === 0) {
-        notifiedTsByUser.clear();
-        clearNotificationsAndUi(ctx.pageId, { resetDismissed: true });
+        const shouldForceClear = !emptyOsCleared;
+        emptyOsCleared = true;
+        clearNotificationsAndUi(ctx.pageId, { resetDismissed: true, forceClearOs: shouldForceClear });
         return;
       }
 
-      const signature = active.map((r) => `${r.user}:${r.ts}`).join("|");
+      emptyOsCleared = false;
+
       let hasNewOrRefreshed = false;
       for (const req of active) {
         const prevTs = notifiedTsByUser.get(req.user);
@@ -593,9 +947,6 @@
       }
 
       if (hasNewOrRefreshed) {
-        if (getDismissedSignature(ctx.pageId) !== signature) {
-          setDismissedSignature(ctx.pageId, null);
-        }
         R.sendMessage({
           action: "showEditRequestNotification",
           pageId: ctx.pageId,
@@ -605,7 +956,19 @@
       }
 
       setTitleAlert(true);
-      renderBanner(active, signature, ctx.pageId);
+      renderBanner(active, ctx.pageId);
+    } catch {
+      if (pollTimer) {
+        consecutivePollErrors++;
+        if (consecutivePollErrors >= MAX_POLL_FAILURES && !failuresUiCleared) {
+          failuresUiCleared = true;
+          clearNotificationsAndUi(ctx.pageId, {
+            resetDismissed: false,
+            forgetNotified: false,
+            forceClearOs: true,
+          });
+        }
+      }
     } finally {
       pollInFlight = false;
     }
@@ -613,17 +976,24 @@
 
   function startPolling() {
     if (pollTimer) return;
+    consecutivePollErrors = 0;
+    failuresUiCleared = false;
+    emptyOsCleared = false;
     pollTimer = setInterval(pollEditRequests, POLL_INTERVAL_MS);
     pollEditRequests();
   }
 
-  function stopPolling() {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
+  function stopPolling({ onlySenderTab = false } = {}) {
+    if (!pollTimer) return;
+    clearInterval(pollTimer);
+    pollTimer = null;
     const ctx = getPageContext();
-    clearNotificationsAndUi(ctx.pageId);
+    clearNotificationsAndUi(ctx.pageId, {
+      resetDismissed: false,
+      forgetNotified: false,
+      forceClearOs: true,
+      onlySenderTab,
+    });
   }
 
   function checkEditorCapacity() {
@@ -639,17 +1009,18 @@
   function cleanupOwnRequestOnEditorEnter() {
     const ctx = getPageContext();
     if (!ctx.pageId || !ctx.remoteUser) return;
+    requestEpoch++;
+    reqState = "idle";
+    reqBusy = false;
+    reqError = null;
     clearSlotFreeState(ctx.pageId);
+    closeActiveFlag();
 
-    // Закрываем оставшийся AUI-флаг 412 (при quick-edit страница не перезагружается)
+    // Закрываем оставшиеся AUI-флаги 412 (при quick-edit страница не перезагружается)
     document.querySelectorAll(".rhelper-edit-req-controls").forEach((ctrl) => {
-      const msg = ctrl.closest(".aui-message");
-      const closeBtn = msg && msg.querySelector(".aui-close-button");
-      if (closeBtn) closeBtn.click();
-      else {
-        const flag = ctrl.closest(".aui-flag");
-        if (flag) flag.remove();
-      }
+      const flag = ctrl.closest(".aui-flag");
+      if (flag) flag.remove();
+      else ctrl.remove();
     });
 
     let hadMarker = myRequestActive;
@@ -687,7 +1058,7 @@
       avatarObserver = null;
     }
     avatarListEl = null;
-    stopPolling();
+    stopPolling({ onlySenderTab: true });
   }
 
   function syncEditorAttachment() {
@@ -718,15 +1089,20 @@
   }
 
   window.addEventListener("pagehide", () => {
+    requestEpoch++;
     const ctx = getPageContext();
     clearSlotFreeState(ctx.pageId);
     if (myRequestActive && ctx.pageId && ctx.remoteUser) {
-      deleteProperty(ctx.pageId, buildPropKey(ctx.remoteUser), { keepalive: true });
+      deleteProperty(ctx.pageId, buildPropKey(ctx.remoteUser), { keepalive: true, timeoutMs: 0 });
       myRequestActive = false;
       try { sessionStorage.removeItem(sessionMarkerKey(ctx.pageId)); } catch {}
     }
     if (notifiedTsByUser.size > 0 && ctx.pageId) {
-      R.sendMessage({ action: "clearEditRequestNotification", pageId: ctx.pageId }).catch(() => {});
+      R.sendMessage({
+        action: "clearEditRequestNotification",
+        pageId: ctx.pageId,
+        onlySenderTab: true,
+      }).catch(() => {});
     }
   });
 })();

@@ -667,6 +667,8 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   if (details.reason === "install") {
     await chrome.storage.local.set({ lastSeenVersion: chrome.runtime.getManifest().version });
     await refreshBadge();
+  } else if (details.reason === "update") {
+    await clearLegacyEditReqNotifications();
   }
 });
 
@@ -1165,24 +1167,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-const EDIT_REQ_NOTIF_PREFIX = "rhelper-edit-req:";
-const SLOT_FREE_NOTIF_PREFIX = "rhelper-slot-free:";
+const EDIT_REQ_NOTIF_PREFIX = "rhelper-edit-req|";
+const SLOT_FREE_NOTIF_PREFIX = "rhelper-slot-free|";
+const LEGACY_EDIT_REQ_PREFIX = "rhelper-edit-req:";
+const LEGACY_SLOT_FREE_PREFIX = "rhelper-slot-free:";
 const NOTIFIED_REQ_STORAGE_KEY = "editReqNotifiedTs";
+const EDIT_REQ_TAB_STORAGE_KEY = "editReqNotifTabs";
 const NOTIFIED_REQ_PRUNE_MS = 60 * 60 * 1000;
 
 let notifiedReqCache = null;
+let notifiedReqPromise = null;
+let editReqTabCache = null;
+let editReqTabPromise = null;
 
 async function getNotifiedReqMap() {
   if (notifiedReqCache) return notifiedReqCache;
-  let stored = {};
-  if (chrome.storage && chrome.storage.session) {
-    try {
-      const data = await chrome.storage.session.get(NOTIFIED_REQ_STORAGE_KEY);
-      stored = (data && data[NOTIFIED_REQ_STORAGE_KEY]) || {};
-    } catch {}
-  }
-  notifiedReqCache = stored;
-  return notifiedReqCache;
+  if (notifiedReqPromise) return notifiedReqPromise;
+  notifiedReqPromise = (async () => {
+    let stored = {};
+    if (chrome.storage && chrome.storage.session) {
+      try {
+        const data = await chrome.storage.session.get(NOTIFIED_REQ_STORAGE_KEY);
+        stored = (data && data[NOTIFIED_REQ_STORAGE_KEY]) || {};
+      } catch {}
+    }
+    notifiedReqCache = stored;
+    notifiedReqPromise = null;
+    return notifiedReqCache;
+  })();
+  return notifiedReqPromise;
 }
 
 async function saveNotifiedReqMap(map) {
@@ -1199,12 +1212,61 @@ async function saveNotifiedReqMap(map) {
   }
 }
 
-function editReqNotifId(pageId, tabId) {
-  return `${EDIT_REQ_NOTIF_PREFIX}${pageId}:${tabId || 0}`;
+async function getEditReqTabMap() {
+  if (editReqTabCache) return editReqTabCache;
+  if (editReqTabPromise) return editReqTabPromise;
+  editReqTabPromise = (async () => {
+    let stored = {};
+    if (chrome.storage && chrome.storage.session) {
+      try {
+        const data = await chrome.storage.session.get(EDIT_REQ_TAB_STORAGE_KEY);
+        stored = (data && data[EDIT_REQ_TAB_STORAGE_KEY]) || {};
+      } catch {}
+    }
+    editReqTabCache = stored;
+    editReqTabPromise = null;
+    return editReqTabCache;
+  })();
+  return editReqTabPromise;
 }
 
-function slotFreeNotifId(pageId, tabId) {
-  return `${SLOT_FREE_NOTIF_PREFIX}${pageId}:${tabId || 0}`;
+async function saveEditReqTabMap(map) {
+  if (chrome.storage && chrome.storage.session) {
+    try {
+      await chrome.storage.session.set({ [EDIT_REQ_TAB_STORAGE_KEY]: map });
+    } catch {}
+  }
+}
+
+function getSenderOrigin(sender) {
+  const urlStr = (sender && sender.url) || (sender && sender.tab && sender.tab.url) || "";
+  if (!urlStr) return "";
+  try {
+    return new URL(urlStr).origin;
+  } catch {
+    return "";
+  }
+}
+
+function editReqNotifId(origin, pageId) {
+  return `${EDIT_REQ_NOTIF_PREFIX}${origin}|${pageId}`;
+}
+
+function slotFreeNotifId(origin, pageId, tabId) {
+  return `${SLOT_FREE_NOTIF_PREFIX}${origin}|${pageId}|${tabId || 0}`;
+}
+
+async function clearLegacyEditReqNotifications() {
+  if (!chrome.notifications || !chrome.notifications.getAll) return;
+  const all = await new Promise((resolve) => {
+    chrome.notifications.getAll((items) => resolve(items || {}));
+  });
+  const legacyIds = Object.keys(all).filter(
+    (id) => id.startsWith(LEGACY_EDIT_REQ_PREFIX) || id.startsWith(LEGACY_SLOT_FREE_PREFIX)
+  );
+  await Promise.all(
+    legacyIds.map((id) => new Promise((resolve) => chrome.notifications.clear(id, () => resolve())))
+  );
 }
 
 async function createExtensionNotification(notifId, title, message) {
@@ -1237,10 +1299,11 @@ async function createExtensionNotification(notifId, title, message) {
 
 async function handleShowEditRequestNotification(message, sender) {
   const tabId = sender && sender.tab ? sender.tab.id : 0;
+  const origin = getSenderOrigin(sender);
   const pageId = message.pageId;
-  const notifId = editReqNotifId(pageId, tabId);
+  const notifId = editReqNotifId(origin, pageId);
   const requesters = Array.isArray(message.requesters) ? message.requesters : [];
-  if (requesters.length === 0) return;
+  if (!pageId || requesters.length === 0) return;
 
   // Дедупликация на уровне браузера (переживает F5, кратковременный выход 12→11→12 и несколько вкладок):
   // показываем OS-уведомление только если появился новый ждущий или обновился ts («Напомнить»)
@@ -1248,7 +1311,7 @@ async function handleShowEditRequestNotification(message, sender) {
   let hasFresh = false;
   for (const r of requesters) {
     if (!r || !r.user || typeof r.ts !== "number") continue;
-    const key = `${pageId}:${r.user}`;
+    const key = `${origin}|${pageId}|${r.user}`;
     if (r.ts > (notifiedMap[key] || 0)) {
       hasFresh = true;
     }
@@ -1257,12 +1320,18 @@ async function handleShowEditRequestNotification(message, sender) {
 
   for (const r of requesters) {
     if (!r || !r.user || typeof r.ts !== "number") continue;
-    const key = `${pageId}:${r.user}`;
+    const key = `${origin}|${pageId}|${r.user}`;
     if (r.ts > (notifiedMap[key] || 0)) {
       notifiedMap[key] = r.ts;
     }
   }
   await saveNotifiedReqMap(notifiedMap);
+
+  const tabMap = await getEditReqTabMap();
+  if (tabId) {
+    tabMap[notifId] = tabId;
+    await saveEditReqTabMap(tabMap);
+  }
 
   const names = requesters.map((r) => r.fullName || r.user).filter(Boolean);
   const title = message.pageTitle
@@ -1276,15 +1345,27 @@ async function handleShowEditRequestNotification(message, sender) {
 }
 
 async function handleClearEditRequestNotification(message, sender) {
-  if (!chrome.notifications) return;
-  const tabId = sender && sender.tab ? sender.tab.id : 0;
-  const notifId = editReqNotifId(message.pageId, tabId);
+  if (!chrome.notifications || !message.pageId) return;
+  const origin = getSenderOrigin(sender);
+  const notifId = editReqNotifId(origin, message.pageId);
+  const tabMap = await getEditReqTabMap();
+
+  if (message.onlySenderTab) {
+    const tabId = sender && sender.tab ? sender.tab.id : 0;
+    if (!tabId || tabMap[notifId] !== tabId) return;
+  }
+
+  if (notifId in tabMap) {
+    delete tabMap[notifId];
+    await saveEditReqTabMap(tabMap);
+  }
   await new Promise((resolve) => chrome.notifications.clear(notifId, () => resolve()));
 }
 
 async function handleShowSlotFreeNotification(message, sender) {
   const tabId = sender && sender.tab ? sender.tab.id : 0;
-  const notifId = slotFreeNotifId(message.pageId, tabId);
+  const origin = getSenderOrigin(sender);
+  const notifId = slotFreeNotifId(origin, message.pageId, tabId);
   const title = message.pageTitle
     ? `Слот освободился: ${message.pageTitle}`
     : "Слот на редактирование свободен";
@@ -1293,26 +1374,61 @@ async function handleShowSlotFreeNotification(message, sender) {
 }
 
 async function handleClearSlotFreeNotification(message, sender) {
-  if (!chrome.notifications) return;
+  if (!chrome.notifications || !message.pageId) return;
   const tabId = sender && sender.tab ? sender.tab.id : 0;
-  const notifId = slotFreeNotifId(message.pageId, tabId);
+  const origin = getSenderOrigin(sender);
+  const notifId = slotFreeNotifId(origin, message.pageId, tabId);
   await new Promise((resolve) => chrome.notifications.clear(notifId, () => resolve()));
+}
+
+function focusTabById(tabId) {
+  if (!tabId) return;
+  chrome.tabs.get(tabId, (tab) => {
+    if (chrome.runtime.lastError || !tab) return;
+    chrome.tabs.update(tabId, { active: true });
+    if (tab.windowId != null) {
+      chrome.windows.update(tab.windowId, { focused: true });
+    }
+  });
 }
 
 if (chrome.notifications && chrome.notifications.onClicked) {
   chrome.notifications.onClicked.addListener((notifId) => {
-    if (!notifId.startsWith(EDIT_REQ_NOTIF_PREFIX) && !notifId.startsWith(SLOT_FREE_NOTIF_PREFIX)) {
+    if (notifId.startsWith(EDIT_REQ_NOTIF_PREFIX)) {
+      chrome.notifications.clear(notifId, () => { void chrome.runtime.lastError; });
+      getEditReqTabMap().then(async (tabMap) => {
+        const tabId = tabMap[notifId];
+        if (notifId in tabMap) {
+          delete tabMap[notifId];
+          await saveEditReqTabMap(tabMap);
+        }
+        focusTabById(tabId);
+      });
       return;
     }
-    const parts = notifId.split(":");
-    const tabId = Number(parts[parts.length - 1]);
-    chrome.notifications.clear(notifId);
-    if (!tabId) return;
-    chrome.tabs.get(tabId, (tab) => {
-      if (chrome.runtime.lastError || !tab) return;
-      chrome.tabs.update(tabId, { active: true });
-      if (tab.windowId != null) {
-        chrome.windows.update(tab.windowId, { focused: true });
+
+    if (notifId.startsWith(SLOT_FREE_NOTIF_PREFIX)) {
+      const parts = notifId.split("|");
+      const tabId = Number(parts[parts.length - 1]);
+      chrome.notifications.clear(notifId, () => { void chrome.runtime.lastError; });
+      focusTabById(tabId);
+    }
+  });
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((closedTabId) => {
+    getEditReqTabMap().then(async (tabMap) => {
+      const ownedIds = Object.keys(tabMap).filter((id) => tabMap[id] === closedTabId);
+      if (ownedIds.length === 0) return;
+      for (const id of ownedIds) {
+        delete tabMap[id];
+      }
+      await saveEditReqTabMap(tabMap);
+      if (chrome.notifications) {
+        for (const id of ownedIds) {
+          chrome.notifications.clear(id, () => { void chrome.runtime.lastError; });
+        }
       }
     });
   });
