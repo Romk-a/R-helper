@@ -1013,22 +1013,33 @@
   border-bottom: none;
 }
 
-/* ===== Напоминание о лимите ячеек в разборе ===== */
+/* ===== Напоминания-тосты внизу экрана (лимит ячеек, перезахват) ===== */
 
 /* Внизу по центру — там панель «Мои в разборе» оказывается реже всего: по умолчанию
    она в правом верхнем углу. Гарантии нет, перетащить её можно и вниз (clampDockPosition()
-   лишь оставляет видимыми DOCK_HEAD_KEEP пикселей), поэтому тост идёт выше по z-index */
-.rhelper-limit-toast {
+   лишь оставляет видимыми DOCK_HEAD_KEEP пикселей), поэтому тосты идут выше по z-index */
+.rhelper-toast-stack {
   position: fixed;
   z-index: 999998; /* выше панели, ниже тултипа и попапа; вровень с рамкой ячейки,
-                      но они не пересекаются — тост внизу по центру */
+                      но они не пересекаются — тосты внизу по центру */
   bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: 90vw;
+  pointer-events: none;
+}
+
+.rhelper-limit-toast {
+  pointer-events: auto;
+  display: flex;
   align-items: stretch; /* кнопка получается ростом в обе строки текста */
   gap: 14px;
-  max-width: 90vw;
+  max-width: 100%;
   padding: 10px 14px;
   background: #fffae6;
   border: 1px solid #ffc400;
@@ -1038,6 +1049,42 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 13px;
   color: #172b4d;
+}
+
+.rhelper-takeover-toast-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  flex: none;
+}
+
+.rhelper-takeover-close-btn {
+  padding: 4px 8px;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.rhelper-takeover-cell-link {
+  color: #974f0c;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.rhelper-takeover-cell-link:hover {
+  color: #5e3107;
+}
+
+.rhelper-takeover-user-copy {
+  color: #974f0c;
+  font-weight: 600;
+  border-bottom: 1px dashed currentColor;
+  cursor: pointer;
+}
+
+.rhelper-takeover-user-copy:hover {
+  color: #5e3107;
 }
 
 .rhelper-limit-toast-body {
@@ -1279,6 +1326,10 @@
   .rhelper-limit-toast:not([data-theme="light"]) { background: #2a2418; border-color: #7a5c00; border-left-color: #ffab00; color: #e0e0e0; }
   .rhelper-limit-toast:not([data-theme="light"]) .rhelper-limit-toast-btn { border-color: #7a5c00; color: #ffc400; }
   .rhelper-limit-toast:not([data-theme="light"]) .rhelper-limit-toast-btn:hover { background: #3d3420; }
+  .rhelper-limit-toast:not([data-theme="light"]) .rhelper-takeover-cell-link { color: #ffc400; }
+  .rhelper-limit-toast:not([data-theme="light"]) .rhelper-takeover-cell-link:hover { color: #ffe380; }
+  .rhelper-limit-toast:not([data-theme="light"]) .rhelper-takeover-user-copy { color: #ffc400; }
+  .rhelper-limit-toast:not([data-theme="light"]) .rhelper-takeover-user-copy:hover { color: #ffe380; }
   .rhelper-edit-req-banner:not([data-theme="light"]) { background: #1c2d41; border-color: #2684ff; border-left-color: #4c9aff; color: #e0e0e0; }
   .rhelper-edit-req-banner:not([data-theme="light"]) .rhelper-edit-req-banner-title { color: #79b8ff; }
   .rhelper-edit-req-banner:not([data-theme="light"]) .rhelper-edit-req-age { color: #a0b3c6; }
@@ -1345,6 +1396,10 @@
 .rhelper-limit-toast[data-theme="dark"] { background: #2a2418; border-color: #7a5c00; border-left-color: #ffab00; color: #e0e0e0; }
 .rhelper-limit-toast[data-theme="dark"] .rhelper-limit-toast-btn { border-color: #7a5c00; color: #ffc400; }
 .rhelper-limit-toast[data-theme="dark"] .rhelper-limit-toast-btn:hover { background: #3d3420; }
+.rhelper-limit-toast[data-theme="dark"] .rhelper-takeover-cell-link { color: #ffc400; }
+.rhelper-limit-toast[data-theme="dark"] .rhelper-takeover-cell-link:hover { color: #ffe380; }
+.rhelper-limit-toast[data-theme="dark"] .rhelper-takeover-user-copy { color: #ffc400; }
+.rhelper-limit-toast[data-theme="dark"] .rhelper-takeover-user-copy:hover { color: #ffe380; }
 .rhelper-edit-req-banner[data-theme="dark"] { background: #1c2d41; border-color: #2684ff; border-left-color: #4c9aff; color: #e0e0e0; }
 .rhelper-edit-req-banner[data-theme="dark"] .rhelper-edit-req-banner-title { color: #79b8ff; }
 .rhelper-edit-req-banner[data-theme="dark"] .rhelper-edit-req-age { color: #a0b3c6; }

@@ -38,6 +38,8 @@
   // Сколько ячеек можно держать в разборе, не получая напоминания
   const IN_PROGRESS_LIMIT = 3;
   const LIMIT_TOAST_TIMEOUT = 8000;
+  const TAKEOVER_TOAST_TIMEOUT = 20000;
+  const TAKEOVER_TOAST_MAX = 3;
 
   let dockEl = null;
   let dockUpdateTimeout = null;
@@ -47,6 +49,10 @@
   let lastCount = null;
   let limitToastEl = null;
   let limitToastTimeout = null;
+  let authToastEl = null;
+  let authToastTimeout = null;
+  // Активные тосты перезахвата: cell → { el, timeout, hovered, originalSnapshot, appliedSnapshot, startTimer }
+  const takeoverToasts = new Map();
   // Пока состояние не прочитано из storage, панель не строим: иначе скрытая
   // крестиком панель успела бы мелькнуть на ранних пересчётах
   let dockStateLoaded = false;
@@ -251,8 +257,7 @@
     }).then((resp) => {
       if (requestId !== tooltipRequestId) return;
 
-      const painter = getPainterName(cell);
-      const painterName = (painter && !cell.hasAttribute("title") && cell.hasAttribute("data-highlight-colour")) ? painter : null;
+      const painterName = getEffectivePainter(cell);
 
       const tooltip = R.buildTooltipContent(resp, {
         onMore: () => showPopup(cell),
@@ -420,8 +425,8 @@
       tooltip.setAttribute("data-mce-bogus", "all");
 
       // Painter badge
-      const painter = getPainterName(cell);
-      if (painter && cell.hasAttribute("data-highlight-colour")) {
+      const painter = getEffectivePainter(cell);
+      if (painter) {
         const painterSpan = document.createElement("span");
         painterSpan.className = "rhelper-tooltip-painter";
         painterSpan.textContent = painter;
@@ -557,6 +562,54 @@
     return cls ? cls.substring("rhelper-painter-".length) : null;
   }
 
+  // Автор актуальной заливки R-Helper: если заливку сняли штатной кнопкой Confluence
+  // (нет data-highlight-colour) или перекрасили штатной палитрой (Confluence вешает title),
+  // старый класс rhelper-painter-* в DOM уже не отражает текущую заливку.
+  function getEffectivePainter(cell) {
+    if (!cell.hasAttribute("data-highlight-colour") || cell.hasAttribute("title")) return null;
+    return getPainterName(cell);
+  }
+
+  function snapshotCellPaint(cell) {
+    return {
+      classes: [...cell.classList].filter(
+        (c) => c.startsWith("highlight-") || c.startsWith("rhelper-painter-") || c.startsWith("rhh-")
+      ),
+      highlightColour: cell.getAttribute("data-highlight-colour"),
+      title: cell.getAttribute("title"),
+    };
+  }
+
+  function sameCellPaint(a, b) {
+    if (!a || !b) return false;
+    if (a.highlightColour !== b.highlightColour || a.title !== b.title) return false;
+    if (a.classes.length !== b.classes.length) return false;
+    const setB = new Set(b.classes);
+    return a.classes.every((c) => setB.has(c));
+  }
+
+  function restoreCellPaint(cell, snapshot) {
+    if (!cell || !cell.isConnected || !snapshot) return;
+    for (const cls of [...cell.classList]) {
+      if (cls.startsWith("highlight-") || cls.startsWith("rhelper-painter-") || cls.startsWith("rhh-")) {
+        cell.classList.remove(cls);
+      }
+    }
+    for (const cls of snapshot.classes) {
+      cell.classList.add(cls);
+    }
+    if (snapshot.highlightColour !== null) {
+      cell.setAttribute("data-highlight-colour", snapshot.highlightColour);
+    } else {
+      cell.removeAttribute("data-highlight-colour");
+    }
+    if (snapshot.title !== null) {
+      cell.setAttribute("title", snapshot.title);
+    } else {
+      cell.removeAttribute("title");
+    }
+  }
+
   function removeColorPalette() {
     if (currentColorPalette) {
       if (currentColorPalette._outsideListener) {
@@ -568,6 +621,39 @@
       currentColorPalette.remove();
       currentColorPalette = null;
       currentPaletteCell = null;
+    }
+  }
+
+  async function changeCellHighlight(cell, color, title) {
+    removeColorPalette();
+    const user = await ensureCurrentUser();
+    if (!cell || !cell.isConnected || !isEditorContext(cell)) return;
+    if (!user) {
+      showAuthToast();
+      return;
+    }
+    removeAuthToast();
+    const prevPainter = getEffectivePainter(cell);
+    const beforeSnapshot = snapshotCellPaint(cell);
+    const existingEntry = takeoverToasts.get(cell);
+    const isContinuation = !!(existingEntry && sameCellPaint(beforeSnapshot, existingEntry.appliedSnapshot));
+
+    if (color === null) {
+      removeHighlight(cell);
+    } else {
+      applyHighlight(cell, color, title);
+    }
+    pushHistoryClass(cell, color, user);
+    const appliedSnapshot = snapshotCellPaint(cell);
+    scheduleDockUpdate();
+
+    if (isContinuation) {
+      existingEntry.appliedSnapshot = appliedSnapshot;
+      if (!existingEntry.hovered) existingEntry.startTimer();
+    } else if (prevPainter && prevPainter !== user) {
+      showTakeoverToast(cell, prevPainter, beforeSnapshot, appliedSnapshot);
+    } else if (existingEntry) {
+      removeTakeoverToast(cell);
     }
   }
 
@@ -587,13 +673,9 @@
       swatch.className = "rhelper-color-swatch";
       swatch.style.backgroundColor = color;
       swatch.dataset.color = color;
-      swatch.addEventListener("click", async (ev) => {
+      swatch.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        const user = await ensureCurrentUser();
-        applyHighlight(cell, color, title);
-        pushHistoryClass(cell, color, user);
-        removeColorPalette();
-        scheduleDockUpdate();
+        changeCellHighlight(cell, color, title);
       });
       palette.appendChild(swatch);
     });
@@ -601,13 +683,9 @@
     const removeSwatch = document.createElement("div");
     removeSwatch.className = "rhelper-color-swatch rhelper-color-remove";
     removeSwatch.title = "Убрать заливку";
-    removeSwatch.addEventListener("click", async (ev) => {
+    removeSwatch.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      const user = await ensureCurrentUser();
-      removeHighlight(cell);
-      pushHistoryClass(cell, null, user);
-      removeColorPalette();
-      scheduleDockUpdate();
+      changeCellHighlight(cell, null);
     });
     palette.appendChild(removeSwatch);
 
@@ -828,6 +906,12 @@
           node.querySelectorAll("iframe").forEach(tryAttachIframe);
         }
       }
+      for (const node of mutation.removedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.tagName === "IFRAME" || (node.querySelector && node.querySelector("iframe"))) {
+          scheduleDockUpdate();
+        }
+      }
     }
   });
 
@@ -952,7 +1036,7 @@
             number: num,
             testRunKey,
             colour,
-            painter: getPainterName(cell),
+            painter: getEffectivePainter(cell),
             columnLabel: colLabels[colIdx] || "",
             comment: commentCol ? getRowComment(table.rows[r], commentCol.index) : "",
           };
@@ -1548,12 +1632,265 @@
       .sort(compareByPaintTime);
   }
 
+  function getToastStack() {
+    let stack = document.querySelector(".rhelper-toast-stack");
+    if (!stack) {
+      stack = document.createElement("div");
+      stack.className = "rhelper-toast-stack";
+      document.body.appendChild(stack);
+    }
+    return stack;
+  }
+
+  function cleanupToastStack() {
+    const stack = document.querySelector(".rhelper-toast-stack");
+    if (stack && stack.childElementCount === 0) {
+      stack.remove();
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (err) {
+        // Fallback ниже для HTTP / отсутствия фокуса / ограничений Clipboard API
+      }
+    }
+    const prevActive = document.activeElement;
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (err) {
+      ok = false;
+    }
+    ta.remove();
+    if (prevActive && typeof prevActive.focus === "function") {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch (err) {
+        // ignore
+      }
+    }
+    return ok;
+  }
+
+  function removeAuthToast() {
+    clearTimeout(authToastTimeout);
+    authToastTimeout = null;
+    if (authToastEl) {
+      authToastEl.remove();
+      authToastEl = null;
+      cleanupToastStack();
+    }
+  }
+
+  function showAuthToast() {
+    removeAuthToast();
+
+    const toast = document.createElement("div");
+    toast.className = "rhelper-limit-toast";
+    R.applyThemeToElement(toast);
+
+    const body = document.createElement("div");
+    body.className = "rhelper-limit-toast-body";
+
+    const title = document.createElement("div");
+    title.className = "rhelper-limit-toast-title";
+    title.textContent = "Не удалось определить пользователя Jira";
+    body.appendChild(title);
+
+    const text = document.createElement("div");
+    text.className = "rhelper-limit-toast-text";
+    text.textContent = "Проверьте авторизацию в Jira или обновите страницу и повторите попытку.";
+    body.appendChild(text);
+
+    toast.appendChild(body);
+
+    const btn = document.createElement("button");
+    btn.className = "rhelper-limit-toast-btn";
+    btn.type = "button";
+    btn.textContent = "Понятно";
+    btn.addEventListener("click", removeAuthToast);
+    toast.appendChild(btn);
+
+    getToastStack().appendChild(toast);
+    authToastEl = toast;
+    authToastTimeout = setTimeout(removeAuthToast, LIMIT_TOAST_TIMEOUT);
+  }
+
+  function removeTakeoverToast(cell) {
+    const entry = takeoverToasts.get(cell);
+    if (!entry) return;
+    clearTimeout(entry.timeout);
+    entry.el.remove();
+    takeoverToasts.delete(cell);
+    cleanupToastStack();
+  }
+
+  function clearAllTakeoverToasts() {
+    for (const cell of [...takeoverToasts.keys()]) {
+      removeTakeoverToast(cell);
+    }
+  }
+
+  function showTakeoverToast(cell, prevPainter, originalSnapshot, appliedSnapshot) {
+    // Для одной ячейки — максимум один тост
+    if (takeoverToasts.has(cell)) {
+      removeTakeoverToast(cell);
+    }
+    // Не больше TAKEOVER_TOAST_MAX одновременно видимых предупреждений
+    while (takeoverToasts.size >= TAKEOVER_TOAST_MAX) {
+      const oldestCell = takeoverToasts.keys().next().value;
+      removeTakeoverToast(oldestCell);
+    }
+
+    const toast = document.createElement("div");
+    toast.className = "rhelper-limit-toast rhelper-takeover-toast";
+    R.applyThemeToElement(toast);
+
+    const body = document.createElement("div");
+    body.className = "rhelper-limit-toast-body";
+
+    const title = document.createElement("div");
+    title.className = "rhelper-limit-toast-title";
+    title.textContent = "Вы изменили чужую заливку";
+    body.appendChild(title);
+
+    const rawLabel = (cell.textContent || "").trim();
+    const cellLabel = rawLabel.length > 60 ? rawLabel.slice(0, 60) + "…" : rawLabel;
+
+    const text = document.createElement("div");
+    text.className = "rhelper-limit-toast-text";
+    if (cellLabel) {
+      text.appendChild(document.createTextNode("Ячейку "));
+      const link = document.createElement("a");
+      link.className = "rhelper-takeover-cell-link";
+      link.href = "#";
+      link.textContent = cellLabel;
+      link.title = "Показать ячейку на странице";
+      link.addEventListener("click", (e) => {
+        e.preventDefault();
+        if (cell && cell.isConnected) scrollToCellElement(cell);
+      });
+      text.appendChild(link);
+      text.appendChild(document.createTextNode(" ранее закрасил "));
+    } else {
+      text.appendChild(document.createTextNode("Эту ячейку ранее закрасил "));
+    }
+    const userSpan = document.createElement("span");
+    userSpan.className = "rhelper-takeover-user-copy";
+    userSpan.textContent = prevPainter;
+    userSpan.title = "Копировать логин в буфер";
+    let userCopiedTimer = null;
+    userSpan.addEventListener("click", (e) => {
+      e.stopPropagation();
+      copyTextToClipboard(prevPainter).then((ok) => {
+        if (!ok) return;
+        userSpan.textContent = "Скопировано!";
+        clearTimeout(userCopiedTimer);
+        userCopiedTimer = setTimeout(() => {
+          userSpan.textContent = prevPainter;
+        }, 1000);
+      });
+    });
+    text.appendChild(userSpan);
+    const tailNode = document.createTextNode(
+      ". Уведомите коллегу или нажмите «Отмена», если это было по ошибке."
+    );
+    text.appendChild(tailNode);
+    body.appendChild(text);
+
+    toast.appendChild(body);
+
+    const actions = document.createElement("div");
+    actions.className = "rhelper-takeover-toast-actions";
+
+    const entry = {
+      el: toast,
+      timeout: null,
+      hovered: false,
+      originalSnapshot,
+      appliedSnapshot,
+      startTimer: null,
+    };
+    let closeDelay = TAKEOVER_TOAST_TIMEOUT;
+    const startTimer = () => {
+      if (takeoverToasts.get(cell) !== entry) return;
+      clearTimeout(entry.timeout);
+      entry.timeout = setTimeout(() => {
+        if (takeoverToasts.get(cell) === entry) removeTakeoverToast(cell);
+      }, closeDelay);
+    };
+    entry.startTimer = startTimer;
+
+    const undoBtn = document.createElement("button");
+    undoBtn.className = "rhelper-limit-toast-btn rhelper-takeover-undo-btn";
+    undoBtn.type = "button";
+    undoBtn.textContent = "Отмена";
+    undoBtn.addEventListener("click", () => {
+      if (!cell || !cell.isConnected || !isEditorContext(cell)) {
+        title.textContent = "Не удалось отменить";
+        tailNode.textContent = ". Ячейка больше недоступна в редакторе.";
+        undoBtn.remove();
+        closeDelay = 4000;
+        startTimer();
+        return;
+      }
+      if (!sameCellPaint(snapshotCellPaint(cell), entry.appliedSnapshot)) {
+        title.textContent = "Не удалось отменить";
+        tailNode.textContent = ". Ячейка уже была изменена после вашей покраски.";
+        undoBtn.remove();
+        closeDelay = 4000;
+        startTimer();
+        return;
+      }
+      restoreCellPaint(cell, entry.originalSnapshot);
+      scheduleDockUpdate();
+      removeTakeoverToast(cell);
+    });
+    actions.appendChild(undoBtn);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "rhelper-limit-toast-btn rhelper-takeover-close-btn";
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.title = "Закрыть";
+    closeBtn.addEventListener("click", () => removeTakeoverToast(cell));
+    actions.appendChild(closeBtn);
+
+    toast.appendChild(actions);
+
+    toast.addEventListener("mouseenter", () => {
+      entry.hovered = true;
+      clearTimeout(entry.timeout);
+      entry.timeout = null;
+    });
+    toast.addEventListener("mouseleave", () => {
+      entry.hovered = false;
+      startTimer();
+    });
+
+    takeoverToasts.set(cell, entry);
+    getToastStack().appendChild(toast);
+    startTimer();
+  }
+
   function removeLimitToast() {
     clearTimeout(limitToastTimeout);
     limitToastTimeout = null;
     if (limitToastEl) {
       limitToastEl.remove();
       limitToastEl = null;
+      cleanupToastStack();
     }
   }
 
@@ -1590,7 +1927,7 @@
     btn.addEventListener("click", removeLimitToast);
     toast.appendChild(btn);
 
-    document.body.appendChild(toast);
+    getToastStack().appendChild(toast);
     limitToastEl = toast;
     limitToastTimeout = setTimeout(removeLimitToast, LIMIT_TOAST_TIMEOUT);
   }
@@ -1824,6 +2161,10 @@
     // Панель нужна только при разборе, то есть в режиме редактирования страницы
     if (!isEditorPage()) {
       removeDock();
+      removeLimitToast();
+      removeAuthToast();
+      clearAllTakeoverToasts();
+      removeColorPalette();
       return;
     }
 
