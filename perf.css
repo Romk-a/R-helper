@@ -1,5 +1,9 @@
 /* perf.css — панель производительности (отдельное окно) */
 
+:root {
+  color-scheme: light;
+}
+
 body {
   margin: 0;
   padding: 16px;
@@ -313,6 +317,7 @@ body {
 /* ===== Тёмная тема ===== */
 
 @media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { color-scheme: dark; }
   :root:not([data-theme="light"]) body { background: #1e1e1e; color: #e0e0e0; }
   :root:not([data-theme="light"]) .perf-header,
   :root:not([data-theme="light"]) .perf-footer { border-color: #333; }
@@ -332,6 +337,7 @@ body {
   :root:not([data-theme="light"]) .perf-slow { color: #ff8a80; }
 }
 
+:root[data-theme="dark"] { color-scheme: dark; }
 :root[data-theme="dark"] body { background: #1e1e1e; color: #e0e0e0; }
 :root[data-theme="dark"] .perf-header,
 :root[data-theme="dark"] .perf-footer { border-color: #333; }

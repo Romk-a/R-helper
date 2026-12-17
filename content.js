@@ -241,6 +241,46 @@
     });
   }
 
+  // Единая оценка текущего состояния покраски ячейки относительно rhh-истории:
+  //   painter            — актуальный автор R-Helper (null, если заливка снята или изменена штатной палитрой);
+  //   currentSlot        — текущий цвет ячейки (hex без «#» или «000000» без заливки);
+  //   history            — записи rhh-* по возрастанию ts;
+  //   lastEntry          — последняя запись rhh-* или null;
+  //   lastMatchesCurrent — описывает ли lastEntry текущее состояние ячейки.
+  function getCellPaintState(cell) {
+    const history = getPaintHistory(cell);
+    const lastEntry = history.length > 0 ? history[history.length - 1] : null;
+    const rawColour = (cell.getAttribute("data-highlight-colour") || "").replace(/^#/, "").toLowerCase();
+    const currentSlot = rawColour || "000000";
+    const painter = getEffectivePainter(cell);
+    const lastMatchesCurrent = !!lastEntry && (
+      currentSlot === "000000"
+        ? lastEntry.color === "000000"
+        : (painter !== null && lastEntry.color === currentSlot && lastEntry.user === painter)
+    );
+    return { painter, currentSlot, history, lastEntry, lastMatchesCurrent };
+  }
+
+  function buildCellPainterBadge(cell) {
+    const { painter, history, lastEntry, lastMatchesCurrent } = getCellPaintState(cell);
+    if (!painter && history.length === 0) return null;
+
+    const span = document.createElement("span");
+    span.className = "rhelper-tooltip-painter rhelper-tooltip-painter-clickable"
+      + (!painter ? " rhelper-tooltip-painter-muted" : "");
+    span.textContent = painter || "История";
+
+    const currentTs = (painter && lastMatchesCurrent && lastEntry) ? lastEntry.ts : 0;
+    span.title = currentTs
+      ? "Покрашено: " + formatPaintTs(currentTs) + " · Нажмите для просмотра истории покраски"
+      : "Нажмите для просмотра истории покраски";
+    span.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      showPaintHistoryPopup(cell);
+    });
+    return span;
+  }
+
   function showTooltip(cell, e) {
     removeTooltip();
 
@@ -257,12 +297,9 @@
     }).then((resp) => {
       if (requestId !== tooltipRequestId) return;
 
-      const painterName = getEffectivePainter(cell);
-
       const tooltip = R.buildTooltipContent(resp, {
         onMore: () => showPopup(cell),
-        painterName,
-        painterTime: painterName ? getLastPaintTime(cell) : null,
+        painterBadge: buildCellPainterBadge(cell),
         projectKey: PROJECT_KEY,
         testCaseKey: keys.testCaseKey,
       });
@@ -418,21 +455,28 @@
       testCaseKey,
     }).then((resp) => {
       if (requestId !== tooltipRequestId) return;
-      if (!resp || resp.error) return;
+
+      const painterBadge = buildCellPainterBadge(cell);
+      if ((!resp || resp.error) && !painterBadge) return;
 
       const tooltip = document.createElement("div");
       tooltip.className = "rhelper-tooltip";
       tooltip.setAttribute("data-mce-bogus", "all");
 
-      // Painter badge
-      const painter = getEffectivePainter(cell);
-      if (painter) {
-        const painterSpan = document.createElement("span");
-        painterSpan.className = "rhelper-tooltip-painter";
-        painterSpan.textContent = painter;
-        const paintTime = getLastPaintTime(cell);
-        if (paintTime) painterSpan.title = paintTime;
-        tooltip.appendChild(painterSpan);
+      if (painterBadge) {
+        const badgesRow = document.createElement("div");
+        badgesRow.className = "rhelper-tooltip-badges";
+        badgesRow.appendChild(painterBadge);
+        tooltip.appendChild(badgesRow);
+      }
+
+      if (!resp || resp.error) {
+        const errDiv = document.createElement("div");
+        errDiv.style.color = "#ff8a80";
+        errDiv.textContent = resp?.error || "Не удалось загрузить данные";
+        tooltip.appendChild(errDiv);
+        mountTooltip(tooltip, cell);
+        return;
       }
 
       const fields = [];
@@ -470,22 +514,181 @@
     });
   }
 
-  // ===== Color Palette =====
+  // ===== Color Palette & Paint History =====
 
   // Цвет «ячейка в разборе»
   const IN_PROGRESS_COLOR = "#ffe380";
   const IN_PROGRESS_SLOT = "ffe380"; // как цвет записан в rhh-классах истории
 
   const PALETTE_COLORS = [
-    { color: "#ff8f73", title: "Умеренный красный 65 %" },
-    { color: "#ffe380", title: "Умеренный жёлтый 45 %" },
-    { color: "#79f2c0", title: "Умеренный зелёный 45 %" },
-    { color: "#4c9aff", title: "Умеренный синий 65 %" },
-    { color: "#998dd9", title: "Умеренный багровый 65 %" },
-    { color: "#c1c7d0", title: "Умеренный серый 45 %" },
+    { color: "#ff8f73", label: "Красный" },
+    { color: "#ffe380", label: "Жёлтый (в разборе)" },
+    { color: "#79f2c0", label: "Зелёный" },
+    { color: "#4c9aff", label: "Синий" },
+    { color: "#998dd9", label: "Фиолетовый" },
+    { color: "#c1c7d0", label: "Серый" },
   ];
 
-  function applyHighlight(cell, color, title) {
+  const PAINT_COLOR_LABELS = Object.assign(
+    { "000000": "Снята заливка" },
+    Object.fromEntries(
+      PALETTE_COLORS.map(({ color, label }) => [color.replace(/^#/, "").toLowerCase(), label])
+    )
+  );
+
+  function formatCssColor(colorSlot) {
+    return /^(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(colorSlot)
+      ? "#" + colorSlot
+      : colorSlot;
+  }
+
+  function createHistorySwatch(colorSlot) {
+    const swatch = document.createElement("span");
+    swatch.className = "rhelper-history-swatch";
+    if (!colorSlot || colorSlot === "000000") {
+      swatch.classList.add("rhelper-history-swatch-none");
+      swatch.title = "Снята заливка";
+    } else {
+      const cssColor = formatCssColor(colorSlot);
+      swatch.style.backgroundColor = cssColor;
+      swatch.title = PAINT_COLOR_LABELS[colorSlot] || cssColor;
+    }
+    return swatch;
+  }
+
+  function createHistoryRow({ color, user, timeText, isCurrent, isExternal }) {
+    const row = document.createElement("div");
+    row.className = "rhelper-history-row"
+      + (isExternal ? " rhelper-history-row-external" : (isCurrent ? " rhelper-history-row-current" : ""));
+
+    row.appendChild(createHistorySwatch(color));
+
+    const info = document.createElement("div");
+    info.className = "rhelper-history-info";
+
+    const userRow = document.createElement("div");
+    userRow.className = "rhelper-history-user-line";
+    const userEl = document.createElement("span");
+    userEl.className = "rhelper-history-user" + (isExternal ? " rhelper-history-user-external" : "");
+    userEl.textContent = user;
+    userRow.appendChild(userEl);
+    if (isCurrent) {
+      const badge = document.createElement("span");
+      badge.className = "rhelper-history-current-badge";
+      badge.textContent = "сейчас";
+      userRow.appendChild(badge);
+    }
+    info.appendChild(userRow);
+
+    const colorEl = document.createElement("span");
+    colorEl.className = "rhelper-history-color";
+    colorEl.textContent = PAINT_COLOR_LABELS[color] || formatCssColor(color);
+    info.appendChild(colorEl);
+
+    row.appendChild(info);
+
+    if (timeText) {
+      const timeEl = document.createElement("span");
+      timeEl.className = "rhelper-history-time";
+      timeEl.textContent = timeText;
+      row.appendChild(timeEl);
+    }
+
+    return row;
+  }
+
+  function showPaintHistoryPopup(cell) {
+    removePopup();
+    removeTooltip();
+    removeColorPalette();
+    clearCellHighlight();
+
+    const detected = detectCell(cell);
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "rhelper-popup-title";
+    titleSpan.textContent = "История покраски";
+    let subtitleText = null;
+    if (detected?.type === "testRun") {
+      subtitleText = detected.testCaseKey + " · " + detected.testRunKey;
+    } else if (detected?.type === "testCase") {
+      subtitleText = detected.testCaseKey;
+    }
+
+    const titleBlock = document.createElement("div");
+    titleBlock.className = "rhelper-popup-title-block";
+    titleBlock.appendChild(titleSpan);
+    if (subtitleText) {
+      const sub = document.createElement("div");
+      sub.className = "rhelper-popup-subtitle";
+      sub.textContent = subtitleText;
+      titleBlock.appendChild(sub);
+    }
+
+    const { overlay, body, setRemovePopup } = R.createPopupShell(titleBlock);
+    const popupEl = overlay.querySelector(".rhelper-popup");
+    if (popupEl) popupEl.classList.add("rhelper-popup-history");
+
+    body.textContent = "";
+
+    const { painter, currentSlot, history, lastMatchesCurrent } = getCellPaintState(cell);
+
+    if (!painter && history.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "rhelper-popup-empty";
+      empty.textContent = "История покраски для этой ячейки отсутствует.";
+      body.appendChild(empty);
+    } else {
+      const list = document.createElement("div");
+      list.className = "rhelper-history-list";
+
+      if (!lastMatchesCurrent) {
+        if (painter) {
+          list.appendChild(createHistoryRow({
+            color: currentSlot,
+            user: painter,
+            timeText: "время неизвестно",
+            isCurrent: true,
+          }));
+        } else {
+          list.appendChild(createHistoryRow({
+            color: currentSlot,
+            user: "Изменено вне R-Helper",
+            isCurrent: true,
+            isExternal: true,
+          }));
+        }
+      }
+
+      [...history].reverse().forEach((entry, idx) => {
+        list.appendChild(createHistoryRow({
+          color: entry.color,
+          user: entry.user || "Неизвестно",
+          timeText: entry.ts ? formatPaintTs(entry.ts) : "время неизвестно",
+          isCurrent: idx === 0 && lastMatchesCurrent,
+        }));
+      });
+
+      body.appendChild(list);
+
+      if (history.length === 0 && painter) {
+        const note = document.createElement("div");
+        note.className = "rhelper-history-note";
+        note.textContent = "Подробная история недоступна (ячейка покрашена в более ранней версии R-Helper)";
+        body.appendChild(note);
+      } else if (history.length >= HISTORY_LIMIT) {
+        const note = document.createElement("div");
+        note.className = "rhelper-history-note";
+        note.textContent = "Показаны последние " + HISTORY_LIMIT + " записей истории";
+        body.appendChild(note);
+      }
+    }
+
+    document.body.appendChild(overlay);
+    currentPopup = overlay;
+    setRemovePopup(removePopup);
+  }
+
+  function applyHighlight(cell, color) {
     for (const cls of [...cell.classList]) {
       if (cls.startsWith("highlight-") || cls.startsWith("rhelper-painter-")) cell.classList.remove(cls);
     }
@@ -548,13 +751,6 @@
       day: "2-digit", month: "2-digit", year: "numeric",
       hour: "2-digit", minute: "2-digit", hour12: false,
     });
-  }
-
-  // Возвращает абсолютное время последней покраски ячейки (из rhh-* классов)
-  // в виде строки для title, либо null если истории нет.
-  function getLastPaintTime(cell) {
-    const ts = getLastPaintTs(cell);
-    return ts ? "Покрашено: " + formatPaintTs(ts) : null;
   }
 
   function getPainterName(cell) {
@@ -624,7 +820,7 @@
     }
   }
 
-  async function changeCellHighlight(cell, color, title) {
+  async function changeCellHighlight(cell, color) {
     removeColorPalette();
     const user = await ensureCurrentUser();
     if (!cell || !cell.isConnected || !isEditorContext(cell)) return;
@@ -641,7 +837,7 @@
     if (color === null) {
       removeHighlight(cell);
     } else {
-      applyHighlight(cell, color, title);
+      applyHighlight(cell, color);
     }
     pushHistoryClass(cell, color, user);
     const appliedSnapshot = snapshotCellPaint(cell);
@@ -668,14 +864,14 @@
     palette.setAttribute("data-mce-bogus", "all");
     R.applyThemeToElement(palette);
 
-    PALETTE_COLORS.forEach(({ color, title }) => {
+    PALETTE_COLORS.forEach(({ color }) => {
       const swatch = document.createElement("div");
       swatch.className = "rhelper-color-swatch";
       swatch.style.backgroundColor = color;
       swatch.dataset.color = color;
       swatch.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        changeCellHighlight(cell, color, title);
+        changeCellHighlight(cell, color);
       });
       palette.appendChild(swatch);
     });

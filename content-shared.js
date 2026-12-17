@@ -264,8 +264,7 @@
 
   function buildTooltipContent(resp, opts) {
     const onMore = opts && opts.onMore;
-    const painterName = opts && opts.painterName;
-    const painterTime = opts && opts.painterTime;
+    const painterBadge = opts && opts.painterBadge;
     const projectKey = (opts && opts.projectKey) || "BT";
     const testCaseKey = opts && opts.testCaseKey;
     const escapedKey = projectKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -273,6 +272,15 @@
     const tooltip = document.createElement("div");
     tooltip.className = "rhelper-tooltip";
     tooltip.setAttribute("data-mce-bogus", "all");
+
+    function appendPainterOnlyRow() {
+      if (painterBadge) {
+        const badgesRow = document.createElement("div");
+        badgesRow.className = "rhelper-tooltip-badges";
+        badgesRow.appendChild(painterBadge);
+        tooltip.appendChild(badgesRow);
+      }
+    }
 
     function appendMoreButton() {
       if (onMore) {
@@ -288,19 +296,21 @@
     }
 
     if (!resp || resp.error) {
-      const errSpan = document.createElement("span");
-      errSpan.style.color = "#ff8a80";
-      errSpan.textContent = resp?.error || "Не удалось загрузить данные";
-      tooltip.appendChild(errSpan);
+      appendPainterOnlyRow();
+      const errDiv = document.createElement("div");
+      errDiv.style.color = "#ff8a80";
+      errDiv.textContent = resp?.error || "Не удалось загрузить данные";
+      tooltip.appendChild(errDiv);
       appendMoreButton();
       return tooltip;
     }
 
     if (!resp.found) {
-      const nfSpan = document.createElement("span");
-      nfSpan.style.color = "#999";
-      nfSpan.textContent = "Результат выполнения не найден";
-      tooltip.appendChild(nfSpan);
+      appendPainterOnlyRow();
+      const nfDiv = document.createElement("div");
+      nfDiv.style.color = "#999";
+      nfDiv.textContent = "Результат выполнения не найден";
+      tooltip.appendChild(nfDiv);
       appendMoreButton();
       return tooltip;
     }
@@ -384,17 +394,13 @@
     // Header badges (painter + run name + VM pills) wrapped in a flex row so they
     // wrap cleanly onto multiple lines without overlapping.
     const vmNames = resp.comment ? extractVmNames(resp.comment) : [];
-    if (painterName || resp.testRunName || vmNames.length > 0) {
+    if (painterBadge || resp.testRunName || vmNames.length > 0) {
       const badgesRow = document.createElement("div");
       badgesRow.className = "rhelper-tooltip-badges";
 
       // Painter name (Confluence-specific, optional)
-      if (painterName) {
-        const painterSpan = document.createElement("span");
-        painterSpan.className = "rhelper-tooltip-painter";
-        painterSpan.textContent = painterName;
-        if (painterTime) painterSpan.title = painterTime;
-        badgesRow.appendChild(painterSpan);
+      if (painterBadge) {
+        badgesRow.appendChild(painterBadge);
       }
 
       // Test run name (placed before VM pills)

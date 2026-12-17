@@ -1,3 +1,7 @@
+:root {
+  color-scheme: light;
+}
+
 body {
   margin: 0;
   padding: 40px 20px;
@@ -228,6 +232,7 @@ body {
 
 /* ===== Dark theme ===== */
 @media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { color-scheme: dark; }
   :root:not([data-theme="light"]) body { background: #121212; color: #e0e0e0; }
   :root:not([data-theme="light"]) .rhelper-options-container { background: #1e1e1e; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3); }
   :root:not([data-theme="light"]) .rhelper-options-header { border-bottom-color: #333; }
@@ -249,6 +254,7 @@ body {
 }
 
 /* Forced dark theme */
+:root[data-theme="dark"] { color-scheme: dark; }
 :root[data-theme="dark"] body { background: #121212; color: #e0e0e0; }
 :root[data-theme="dark"] .rhelper-options-container { background: #1e1e1e; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3); }
 :root[data-theme="dark"] .rhelper-options-header { border-bottom-color: #333; }
