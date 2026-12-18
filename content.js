@@ -11,6 +11,14 @@
   if (!PROJECT_KEY) return;
   const TEST_CASE_PREFIX = PROJECT_KEY + "-T";
   const TEST_RUN_PREFIX = PROJECT_KEY + "-C";
+  const DEFAULT_ACTUALIZATION_ROOT_ID = "488384555";
+  const ACTUALIZATION_ROOT_IDS = (() => {
+    const ids = String(settingsData.settings.actualizationPageIds || "")
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d+$/.test(s));
+    return new Set(ids.length > 0 ? ids : [DEFAULT_ACTUALIZATION_ROOT_ID]);
+  })();
   const HISTORY_LIMIT = 20;
 
   let currentTooltip = null;
@@ -125,12 +133,37 @@
     };
   }
 
-  // ===== "Актуализация" table detection =====
+  // ===== "Актуализация" page & table detection =====
+
+  function getMetaContent(name) {
+    const el = document.querySelector(`meta[name="${name}"]`);
+    return el ? (el.getAttribute("content") || "").trim() : "";
+  }
+
+  // Страница относится к разделу актуализации, если её родитель (ajs-parent-page-id)
+  // или любой предок в хлебных крошках (#breadcrumbs) входит в ACTUALIZATION_ROOT_IDS.
+  // Оба источника присутствуют в главном document и в просмотре, и в редакторе
+  // (resumedraft.action). Саму головную страницу исключаем: в редакторе последняя
+  // крошка указывает на текущую страницу.
+  function isActualizationPage() {
+    const pageId = getMetaContent("ajs-page-id");
+    if (!pageId || ACTUALIZATION_ROOT_IDS.has(pageId)) return false;
+
+    const parentId = getMetaContent("ajs-parent-page-id");
+    if (parentId && ACTUALIZATION_ROOT_IDS.has(parentId)) return true;
+
+    for (const a of document.querySelectorAll('#breadcrumbs a[href*="pageId="]')) {
+      const m = /[?&]pageId=(\d+)(?:[&#]|$)/.exec(a.getAttribute("href") || "");
+      if (m && ACTUALIZATION_ROOT_IDS.has(m[1])) return true;
+    }
+    return false;
+  }
 
   const testCasePrefixRe = new RegExp("^" + TEST_CASE_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\d+$");
 
   function isTestCaseKeyCell(cell) {
     if (cell.tagName !== "TD" && cell.tagName !== "TH") return false;
+    if ((cell.colSpan || 1) > 1) return false;
     return testCasePrefixRe.test(cell.textContent.trim());
   }
 
@@ -140,6 +173,15 @@
     if (keys) return { type: "testRun", ...keys };
     if (isTestCaseKeyCell(cell)) return { type: "testCase", testCaseKey: cell.textContent.trim() };
     return null;
+  }
+
+  // Активное поведение в редакторе (перехват клика + палитра покраски) для ячеек BT-T…
+  // включается только на страницах раздела актуализации, чтобы не мешать редактировать
+  // обычные таблицы (например, требования) в других пространствах. Тултип работает везде.
+  function canPaintDetectedCell(detected) {
+    if (!detected) return false;
+    if (detected.type === "testRun") return true;
+    return detected.type === "testCase" && isActualizationPage();
   }
 
   // ===== Communication with background =====
@@ -983,9 +1025,12 @@
 
   function handleMouseDown(e) {
     const cell = e.target.closest("td, th");
-    if (!detectCell(cell)) return;
+    const detected = detectCell(cell);
+    if (!detected) return;
     if (isEditorContext(cell)) {
-      e.preventDefault();
+      if (canPaintDetectedCell(detected) || e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+      }
     }
   }
 
@@ -1004,6 +1049,9 @@
         e.stopPropagation();
         const link = cell.querySelector("a[href]");
         if (link) (window.top || window).open(link.href, "_blank");
+        return;
+      }
+      if (!canPaintDetectedCell(detected)) {
         return;
       }
       if (e.ctrlKey || e.metaKey) {
@@ -1137,6 +1185,10 @@
   const UNKNOWN_PAINTER = "Неизвестно";
   const FLASH_DURATION = 1500; // синхронно с анимацией .rhelper-flash в content.css
   const COMMENT_HEADER_RE = /^коммент/i;
+  const REASON_HEADER_RE = /^причина/i;
+  const ERRORS_HEADER_RE = /^ошибк/i;
+  const NAME_HEADER_RE = /^(?:name|названи)/i;
+  const EMPTY_COMMENT_PLACEHOLDER_RE = /^[-—–]+$/;
   const COMMENT_HEADER_ROWS = 2; // шапка таблицы занимает до двух строк
 
   // Ищет столбец комментариев в шапке: { row, index } или null.
@@ -1183,8 +1235,173 @@
     return hasText;
   }
 
+  function getRowTextAtCol(row, targetColIdx) {
+    if (targetColIdx < 0) return "";
+    let idx = 0;
+    for (const cell of row.children) {
+      const span = cell.colSpan || 1;
+      if (targetColIdx >= idx && targetColIdx < idx + span) {
+        const text = cell.textContent.replace(/\s+/g, " ").trim();
+        return EMPTY_COMMENT_PLACEHOLDER_RE.test(text) ? "" : text;
+      }
+      idx += span;
+    }
+    return "";
+  }
+
+  // Заголовок или подпись прямо перед таблицей (например, <h3>Astra 1.8</h3> или
+  // абзац «Astra 1.7: неактивные тесты с тегом „required“…»). В просмотре Confluence
+  // оборачивает <table> в <div class="table-wrap">, поэтому поднимаемся из одиночной обёртки.
+  function findPrecedingTableTitle(table) {
+    let anchor = table;
+    while (
+      anchor.parentElement &&
+      anchor.parentElement.tagName === "DIV" &&
+      anchor.parentElement.children.length === 1
+    ) {
+      anchor = anchor.parentElement;
+    }
+    let prev = anchor.previousElementSibling;
+    for (let steps = 0; prev && steps < 5; steps++, prev = prev.previousElementSibling) {
+      if (prev.tagName === "TABLE" || (prev.querySelector && prev.querySelector("table"))) break;
+      const text = prev.textContent.replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      if (/^H[1-6]$/.test(prev.tagName)) return text;
+      if ((prev.tagName === "P" || prev.tagName === "DIV") && text.length <= 160) return text;
+      break;
+    }
+    return "";
+  }
+
+  function extractActualizationRowComment(row, cols) {
+    if (cols.reasonIdx >= 0) {
+      const reason = getRowTextAtCol(row, cols.reasonIdx);
+      if (reason) return reason;
+    }
+    if (cols.commentIdx >= 0) {
+      const comment = getRowTextAtCol(row, cols.commentIdx);
+      if (comment) return comment;
+    }
+    if (cols.errorsIdx >= 0) {
+      const errors = getRowTextAtCol(row, cols.errorsIdx);
+      if (errors) return errors;
+    }
+    if (cols.reasonIdx < 0 && cols.commentIdx < 0 && cols.errorsIdx < 0 && cols.nameIdx >= 0) {
+      return getRowTextAtCol(row, cols.nameIdx);
+    }
+    return "";
+  }
+
+  // Общая классификация ячейки для таблиц прогонов и таблиц актуализации:
+  // без заливки → unpainted; жёлтая (#ffe380) → painted + inProgress; иная → painted + done.
+  // getComment вызывается лениво только для закрашенных ячеек.
+  function addCellToStats(stats, {
+    cell,
+    number,
+    testRunKey = "",
+    columnLabel = "",
+    tableTitle = "",
+    colIdx,
+    tableIdx,
+    rowIdx,
+    sectionIdx = 0,
+    getComment,
+  }) {
+    stats.total++;
+
+    const colour = (cell.getAttribute("data-highlight-colour") || "").toLowerCase();
+    if (!colour) {
+      // colIdx — чтобы стенды в списке шли в том же порядке, что колонки на странице
+      stats.unpainted.push({
+        cell, number, testRunKey, columnLabel, tableTitle, colIdx, tableIdx, rowIdx, sectionIdx,
+      });
+      return;
+    }
+
+    const item = {
+      cell,
+      number,
+      testRunKey,
+      colour,
+      painter: getEffectivePainter(cell),
+      columnLabel,
+      tableTitle,
+      colIdx,
+      tableIdx,
+      rowIdx,
+      comment: getComment ? getComment() : "",
+    };
+    stats.painted.push(item);
+    if (colour === IN_PROGRESS_COLOR) {
+      // время именно последней покраски в жёлтый — от него считается «сколько в разборе»
+      item.ts = getLastPaintTs(cell, IN_PROGRESS_SLOT);
+      stats.inProgress.push(item);
+    } else {
+      stats.done++;
+    }
+  }
+
+  // Разбирает рабочую таблицу на странице раздела актуализации. Мини-таблицы с легендами
+  // цветов не содержат ячеек BT-T… и пропускаются без увеличения stats.tableCount.
+  function collectActualizationTableStats(table, stats) {
+    const headerRow = table.rows[0];
+    if (!headerRow) return;
+
+    const headers = mapHeaderRow(headerRow, (text) => text);
+    const cols = {
+      reasonIdx: headers.findIndex((h) => REASON_HEADER_RE.test(h)),
+      commentIdx: headers.findIndex((h) => COMMENT_HEADER_RE.test(h)),
+      errorsIdx: headers.findIndex((h) => ERRORS_HEADER_RE.test(h)),
+      nameIdx: headers.findIndex((h) => NAME_HEADER_RE.test(h)),
+    };
+
+    const baseTitle = findPrecedingTableTitle(table);
+    let sectionTitle = "";
+    let sectionIdx = 0;
+    let tableIdx = -1;
+
+    for (let r = 1; r < table.rows.length; r++) {
+      const row = table.rows[r];
+      if (row.children.length === 1 && (row.children[0].colSpan || 1) > 1) {
+        const dividerText = row.children[0].textContent.replace(/\s+/g, " ").trim();
+        if (dividerText && !testCasePrefixRe.test(dividerText)) {
+          sectionTitle = dividerText;
+          sectionIdx++;
+        }
+        continue;
+      }
+
+      let keyCell = null;
+      let keyColIdx = -1;
+      for (const cell of row.children) {
+        if (isTestCaseKeyCell(cell)) {
+          keyCell = cell;
+          keyColIdx = getCellColumnIndex(cell);
+          break;
+        }
+      }
+      if (!keyCell) continue;
+
+      if (tableIdx < 0) tableIdx = stats.tableCount++;
+      const testCaseKey = keyCell.textContent.trim();
+      const groupTitle = sectionTitle || baseTitle || ("Таблица " + (tableIdx + 1));
+
+      addCellToStats(stats, {
+        cell: keyCell,
+        number: testCaseKey,
+        tableTitle: groupTitle,
+        colIdx: keyColIdx,
+        tableIdx,
+        rowIdx: r,
+        sectionIdx,
+        getComment: () => extractActualizationRowComment(row, cols),
+      });
+    }
+  }
+
   // Проходит по всем таблицам документа и раскладывает ячейки прогонов
-  // (числа в колонках вида C12345) на неразобранные / в разборе / разобранные.
+  // (числа в колонках вида C12345) или — на страницах раздела актуализации —
+  // ячейки ключей тест-кейсов (BT-T…) на неразобранные / в разборе / разобранные.
   function collectPageStats(doc, stats) {
     for (const table of doc.querySelectorAll("table")) {
       const headerRow = table.rows[0];
@@ -1192,7 +1409,12 @@
 
       // Индекс колонки → ключ прогона (с учётом colspan в заголовке)
       const runKeys = mapHeaderRow(headerRow, extractTestRunKey);
-      if (!runKeys.some(Boolean)) continue;
+      if (!runKeys.some(Boolean)) {
+        if (stats.isActualization) {
+          collectActualizationTableStats(table, stats);
+        }
+        continue;
+      }
 
       // Индекс колонки → название стенда из второй строки шапки («Смоленск», «Воронеж», …)
       const subHeader = table.rows[1] && isSubHeaderRow(table.rows[1], runKeys) ? table.rows[1] : null;
@@ -1216,34 +1438,17 @@
           if (!num) continue;
 
           stats.runKeys.add(testRunKey);
-          stats.total++;
-
-          const colour = (cell.getAttribute("data-highlight-colour") || "").toLowerCase();
-          if (!colour) {
-            // colIdx — чтобы стенды в списке шли в том же порядке, что колонки на странице
-            stats.unpainted.push({
-              cell, number: num, testRunKey, columnLabel: colLabels[colIdx] || "", tableTitle, colIdx, tableIdx,
-            });
-            continue;
-          }
-
-          const item = {
+          addCellToStats(stats, {
             cell,
             number: num,
             testRunKey,
-            colour,
-            painter: getEffectivePainter(cell),
             columnLabel: colLabels[colIdx] || "",
-            comment: commentCol ? getRowComment(table.rows[r], commentCol.index) : "",
-          };
-          stats.painted.push(item);
-          if (colour === IN_PROGRESS_COLOR) {
-            // время именно последней покраски в жёлтый — от него считается «сколько в разборе»
-            item.ts = getLastPaintTs(cell, IN_PROGRESS_SLOT);
-            stats.inProgress.push(item);
-          } else {
-            stats.done++;
-          }
+            tableTitle,
+            colIdx,
+            tableIdx,
+            rowIdx: r,
+            getComment: () => (commentCol ? getRowComment(table.rows[r], commentCol.index) : ""),
+          });
         }
       }
     }
@@ -1251,17 +1456,31 @@
   }
 
   function collectPageStatsAll() {
-    const stats = { total: 0, tableCount: 0, unpainted: [], done: 0, inProgress: [], painted: [], runKeys: new Set() };
+    const stats = {
+      total: 0,
+      tableCount: 0,
+      unpainted: [],
+      done: 0,
+      inProgress: [],
+      painted: [],
+      runKeys: new Set(),
+      isActualization: isActualizationPage(),
+    };
     collectPageStats(document, stats);
     forEachIframeDoc((doc) => collectPageStats(doc, stats));
     return stats;
+  }
+
+  function extractNumericOrder(label) {
+    const m = /(\d+)$/.exec(String(label || ""));
+    return m ? Number(m[1]) : 0;
   }
 
   // Единый порядок ячеек «в разборе» для статистики и панели: сначала те, что взяты
   // в разбор раньше. Время покраски неизвестно (красили не через R-Helper) — в конец,
   // при равном времени порядок задаёт номер, иначе он скакал бы между пересчётами.
   function compareByPaintTime(a, b) {
-    return (a.ts || Infinity) - (b.ts || Infinity) || Number(a.number) - Number(b.number);
+    return (a.ts || Infinity) - (b.ts || Infinity) || extractNumericOrder(a.number) - extractNumericOrder(b.number);
   }
 
   function scrollToCellElement(cell) {
@@ -1365,8 +1584,8 @@
       chip.classList.add("rhelper-stats-cell-coloured");
       chip.style.setProperty("--rhelper-cell-colour", item.colour);
     }
-    chip.title = (item.columnLabel ? item.columnLabel + " · " : "")
-      + item.testRunKey + " — показать ячейку на странице";
+    const chipContext = [item.columnLabel, item.testRunKey || item.tableTitle].filter(Boolean).join(" · ");
+    chip.title = (chipContext ? chipContext + " — " : "") + "показать ячейку на странице";
     chip.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -1414,8 +1633,8 @@
   // order — порядок групп: стенды по колонкам, таблицы — как идут на странице.
   function unpaintedGroupOf(item) {
     if (item.columnLabel) return { key: item.columnLabel, order: [0, item.colIdx] };
-    if (item.tableTitle) return { key: item.tableTitle, order: [1, item.tableIdx] };
-    return { key: item.testRunKey, order: [2, item.tableIdx, item.colIdx] };
+    if (item.tableTitle) return { key: item.tableTitle, order: [1, item.tableIdx, item.sectionIdx || 0] };
+    return { key: item.testRunKey || "Тест-кейсы", order: [2, item.tableIdx, item.colIdx] };
   }
 
   function compareOrder(a, b) {
@@ -1496,7 +1715,8 @@
         chip.href = "#";
         chip.textContent = item.number;
         const place = item.columnLabel || item.tableTitle;
-        chip.title = (place ? place + " · " : "") + item.testRunKey + " — показать ячейку на странице";
+        const chipContext = [place, item.testRunKey].filter(Boolean).join(" · ");
+        chip.title = (chipContext ? chipContext + " — " : "") + "показать ячейку на странице";
         chip.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -1518,14 +1738,20 @@
     if (stats.total === 0) {
       const empty = document.createElement("div");
       empty.className = "rhelper-popup-empty";
-      empty.textContent = "На странице не найдено таблиц с колонками прогонов (C…).";
+      empty.textContent = stats.isActualization
+        ? "На странице нет тест-кейсов для актуализации."
+        : "На странице не найдено таблиц с колонками прогонов (C…).";
       body.appendChild(empty);
       return;
     }
 
+    const totalTileHint = stats.isActualization && stats.runKeys.size === 0
+      ? "Все ячейки с ключами тест-кейсов в таблицах актуализации"
+      : "Все ячейки с номерами тест-кейсов в колонках прогонов";
+
     const grid = document.createElement("div");
     grid.className = "rhelper-stats-grid";
-    grid.appendChild(buildStatTile(stats.total, "Всего ячеек", "", "Все ячейки с номерами тест-кейсов в колонках прогонов"));
+    grid.appendChild(buildStatTile(stats.total, "Всего ячеек", "", totalTileHint));
     grid.appendChild(buildStatTile(stats.unpainted.length, "Не разобрано", "rhelper-stat-tile-plain", "Ячейки без заливки"));
     grid.appendChild(buildStatTile(stats.inProgress.length, "В разборе", "rhelper-stat-tile-progress", "Ячейки, закрашенные жёлтым"));
     grid.appendChild(buildStatTile(stats.done, "Разобрано", "rhelper-stat-tile-done", "Ячейки, закрашенные любым цветом, кроме жёлтого"));
@@ -1664,7 +1890,7 @@
   // Свежие сверху; время неизвестно — в конец; при равенстве порядок задаёт номер
   function compareByLastPaintDesc(a, b) {
     return (b.paint.lastTs || -Infinity) - (a.paint.lastTs || -Infinity)
-      || Number(a.number) - Number(b.number);
+      || extractNumericOrder(a.number) - extractNumericOrder(b.number);
   }
 
   function collectMyPainted(stats) {
@@ -1786,7 +2012,13 @@
         renderMyStats(body, items);
       } else {
         titleSpan.textContent = "Статистика страницы";
-        subtitle.textContent = stats.runKeys.size > 0 ? "Прогонов на странице: " + stats.runKeys.size : "";
+        if (stats.runKeys.size > 0) {
+          subtitle.textContent = "Прогонов на странице: " + stats.runKeys.size;
+        } else if (stats.isActualization && stats.tableCount > 0) {
+          subtitle.textContent = "Таблиц на странице: " + stats.tableCount;
+        } else {
+          subtitle.textContent = "";
+        }
         renderPageStats(body, stats);
       }
       body.scrollTop = 0;
@@ -2447,10 +2679,34 @@
     }
 
     if (message.action === "scrollToCell") {
-      // Один номер повторяется в строке по стендам, поэтому ищем по паре «прогон + номер»
-      // и только среди своих жёлтых — иначе прокрутка уезжала к ячейке коллеги
-      const target = collectMyInProgress().find((item) =>
-        item.number === message.cellNumber && item.testRunKey === message.testRunKey);
+      // Один номер повторяется в строке по стендам (а на страницах актуализации ключ
+      // теоретически может встретиться в двух таблицах). Сначала отбираем только свои жёлтые
+      // ячейки с нужным ключом и прогоном, затем уточняем по координатам (или по таблице+колонке,
+      // если при совместном редактировании сдвинулись строки). При неоднозначности не прыгаем
+      // к первому попавшемуся дубликату.
+      const targetRunKey = message.testRunKey || "";
+      const candidates = collectMyInProgress().filter((item) =>
+        item.number === message.cellNumber && (item.testRunKey || "") === targetRunKey);
+      const hasPos = Number.isInteger(message.tableIdx) &&
+        Number.isInteger(message.rowIdx) &&
+        Number.isInteger(message.colIdx);
+
+      let target = null;
+      if (hasPos) {
+        target = candidates.find((item) =>
+          item.tableIdx === message.tableIdx &&
+          item.rowIdx === message.rowIdx &&
+          item.colIdx === message.colIdx) || null;
+        if (!target) {
+          const sameCol = candidates.filter((item) =>
+            item.tableIdx === message.tableIdx && item.colIdx === message.colIdx);
+          if (sameCol.length === 1) target = sameCol[0];
+        }
+      }
+      if (!target && candidates.length === 1) {
+        target = candidates[0];
+      }
+
       if (target) scrollToCellElement(target.cell);
       sendResponse({ found: !!target });
     }
@@ -2467,8 +2723,11 @@
           username,
           cells: collectMyInProgress().map((item) => ({
             number: item.number,
-            testRunKey: item.testRunKey,
-            columnLabel: item.columnLabel,
+            testRunKey: item.testRunKey || "",
+            columnLabel: item.columnLabel || item.tableTitle || "",
+            tableIdx: item.tableIdx,
+            rowIdx: item.rowIdx,
+            colIdx: item.colIdx,
           })),
         });
       })();

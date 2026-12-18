@@ -242,14 +242,22 @@
       link.href = "#";
       link.className = "rhelper-popup-inprogress-link";
       link.textContent = cell.number;
-      link.title = (cell.columnLabel ? cell.columnLabel + " · " : "") + cell.testRunKey;
+      link.title = [cell.columnLabel, cell.testRunKey].filter(Boolean).join(" · ") || cell.number;
       link.addEventListener("click", async (e) => {
         e.preventDefault();
-        await chrome.tabs.sendMessage(tab.id, {
+        const res = await sendToTab(tab.id, {
           action: "scrollToCell",
           cellNumber: cell.number,
           testRunKey: cell.testRunKey,
+          tableIdx: cell.tableIdx,
+          rowIdx: cell.rowIdx,
+          colIdx: cell.colIdx,
         });
+        if (!res || res.error || !res.found) {
+          showToast(res?.error || "Ячейка не найдена — список обновлён");
+          await loadInProgress();
+          return;
+        }
         window.close();
       });
       listEl.appendChild(link);

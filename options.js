@@ -4,6 +4,7 @@
   const jiraUrlInput = document.getElementById("jiraUrl");
   const confluenceUrlInput = document.getElementById("confluenceUrl");
   const projectKeyInput = document.getElementById("projectKey");
+  const actualizationPageIdsInput = document.getElementById("actualizationPageIds");
   const saveBtn = document.getElementById("saveBtn");
   const testBtn = document.getElementById("testBtn");
   const statusMessage = document.getElementById("statusMessage");
@@ -41,6 +42,31 @@
     return value.trim().toUpperCase().replace(/-[TC]?$/, "");
   }
 
+  // Принимает пустую строку (= дефолт 488384555), один или несколько числовых pageId
+  // через запятую/пробел, либо полные ссылки Confluence с ?pageId=…
+  function parseActualizationPageIds(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, value: "" };
+    const ids = [];
+    const seen = new Set();
+    for (const token of trimmed.split(/[,;\s]+/)) {
+      if (!token) continue;
+      let id = null;
+      if (/^\d+$/.test(token)) {
+        id = token;
+      } else {
+        const m = /[?&]pageId=(\d+)(?:[&#]|$)/.exec(token);
+        if (m) id = m[1];
+      }
+      if (!id) return { ok: false, value: "" };
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+    return { ok: true, value: ids.join(", ") };
+  }
+
   function hostPattern(urlStr) {
     try {
       const url = new URL(urlStr);
@@ -58,11 +84,12 @@
       projectKeyInput.value = data.settings.projectKey
         || (data.settings.testCasePrefix || "").replace(/-T$/, "")
         || "";
+      actualizationPageIdsInput.value = data.settings.actualizationPageIds || "";
     }
   }
 
   function clearInputErrors() {
-    for (const input of [jiraUrlInput, confluenceUrlInput, projectKeyInput]) {
+    for (const input of [jiraUrlInput, confluenceUrlInput, projectKeyInput, actualizationPageIdsInput]) {
       input.classList.remove("rhelper-options-input-error");
     }
   }
@@ -74,9 +101,11 @@
     const jiraUrl = normalizeUrl(jiraUrlInput.value.trim());
     const confluenceUrl = normalizeUrl(confluenceUrlInput.value.trim());
     const projectKey = normalizeProjectKey(projectKeyInput.value);
+    const parsedActIds = parseActualizationPageIds(actualizationPageIdsInput.value);
 
     let hasError = false;
     let keyError = false;
+    let actIdsError = false;
 
     if (!jiraUrl || !validateUrl(jiraUrl)) {
       jiraUrlInput.classList.add("rhelper-options-input-error");
@@ -91,11 +120,19 @@
       hasError = true;
       keyError = !!projectKey;
     }
+    if (!parsedActIds.ok) {
+      actualizationPageIdsInput.classList.add("rhelper-options-input-error");
+      hasError = true;
+      actIdsError = true;
+    }
 
     if (hasError) {
-      showStatus(keyError
+      const msg = keyError
         ? "Ключ проекта — латинские буквы и цифры, начинается с буквы (например BT)."
-        : "Заполните все поля корректно.", "error");
+        : actIdsError
+          ? "Раздел актуализации — числовой pageId (или несколько через запятую)."
+          : "Заполните все поля корректно.";
+      showStatus(msg, "error");
       return;
     }
 
@@ -122,8 +159,10 @@
     jiraUrlInput.value = jiraUrl;
     confluenceUrlInput.value = confluenceUrl;
     projectKeyInput.value = projectKey;
+    actualizationPageIdsInput.value = parsedActIds.value;
 
     const settings = { jiraUrl, confluenceUrl, projectKey };
+    if (parsedActIds.value) settings.actualizationPageIds = parsedActIds.value;
     await chrome.storage.local.set({ settings });
 
     try {

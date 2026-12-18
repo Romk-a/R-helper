@@ -727,6 +727,7 @@
 .rhelper-stats-cell {
   flex: none;
   min-width: 62px;
+  white-space: nowrap;
   text-align: center;
   font-size: 12px;
   font-family: 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace;
@@ -1016,6 +1017,7 @@
 .rhelper-dock-num {
   font-family: "SF Mono", "Fira Code", Menlo, Consolas, monospace;
   font-weight: 600;
+  white-space: nowrap;
   text-align: center;
   color: #0052cc;
   background: #f4f5f7;
