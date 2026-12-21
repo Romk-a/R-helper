@@ -21,6 +21,33 @@ const CACHE_LOG_MAX = 500;
 
 const CONTENT_SCRIPT_ID = "rhelper-content-script";
 const JIRA_CONTENT_SCRIPT_ID = "rhelper-jira-content-script";
+const CACHE_SOURCE_KEY = "cacheSource";
+
+let serverGeneration = 0;
+
+// С какого JIRA_BASE реально наполнялся текущий кэш. Не перезаписывается при смене
+// настроек, пока кэш не очищен (или полностью не истёк), чтобы диагностика замечала
+// оставшиеся данные от прежнего сервера даже после новых запросов.
+let cacheSourceUrl = null;
+let cacheSourceDirty = false;
+
+function markCacheSource(sourceUrl = JIRA_BASE) {
+  if (!sourceUrl || cacheSourceUrl) return;
+  cacheSourceUrl = sourceUrl;
+  cacheSourceDirty = true;
+}
+
+function hasAnyCachedData() {
+  return Boolean(
+    cachedCurrentUser
+    || testRunCache.size > 0
+    || dirtyRuns.size > 0
+    || Object.keys(testRunIndex).length > 0
+    || attachmentsCache.size > 0
+    || testCaseCache.size > 0
+    || testCaseInfoCache.size > 0
+  );
+}
 
 function logCache(action, details) {
   cacheLog.push({ ts: Date.now(), action, details });
@@ -122,7 +149,8 @@ function getCached(cache, key) {
   return entry.data;
 }
 
-function setCache(cache, key, data) {
+function setCache(cache, key, data, sourceUrl = JIRA_BASE) {
+  markCacheSource(sourceUrl);
   cache.set(key, { data, ts: Date.now() });
   // Прогоны лежат в storage по одному ключу на прогон — пишем только изменившийся
   if (cache === testRunCache) {
@@ -161,6 +189,7 @@ function cancelPendingPersists() {
   clearTimeout(runPersistTimer);
   runPersistTimer = null;
   dirtyRuns.clear();
+  cacheSourceDirty = false;
 }
 
 async function persistCache(name, map) {
@@ -170,15 +199,22 @@ async function persistCache(name, map) {
     clearTimeout(pending);
     persistTimers.delete(name);
   }
+  const wroteSource = cacheSourceDirty && !!cacheSourceUrl;
   try {
     const plain = {};
     for (const [key, entry] of map) {
       const data = entry.data instanceof Map ? [...entry.data] : entry.data;
       plain[key] = { data, ts: entry.ts };
     }
-    await chrome.storage.local.set({ [name]: plain });
+    const writes = { [name]: plain };
+    if (wroteSource) {
+      writes[CACHE_SOURCE_KEY] = { jiraUrl: cacheSourceUrl };
+      cacheSourceDirty = false;
+    }
+    await chrome.storage.local.set(writes);
     logCache("PERSIST", name + ": " + map.size + " entries");
   } catch (e) {
+    if (wroteSource) cacheSourceDirty = true;
     logCache("PERSIST_ERR", name + ": " + e.message);
   }
 }
@@ -221,6 +257,7 @@ async function persistDirtyRuns() {
   dirtyRuns.clear();
 
   const t0 = performance.now();
+  const wroteSource = cacheSourceDirty && !!cacheSourceUrl;
   try {
     const writes = {};
     let results = 0;
@@ -233,6 +270,10 @@ async function persistDirtyRuns() {
       results += data.length;
     }
     writes[RUN_INDEX_KEY] = testRunIndex;
+    if (wroteSource) {
+      writes[CACHE_SOURCE_KEY] = { jiraUrl: cacheSourceUrl };
+      cacheSourceDirty = false;
+    }
     // Раз уж пишем — заодно сохраняем накопленную статистику, чтобы не делать
     // ради неё отдельный поход в storage. Замер ниже включает и её объём.
     if (perfDirty) {
@@ -252,6 +293,7 @@ async function persistDirtyRuns() {
     // в памяти и пропали бы вместе с воркером. Таймер не взводим: повтор случится
     // при следующей записи, а немедленная повторная попытка при полном диске зациклилась бы.
     for (const runKey of keys) dirtyRuns.add(runKey);
+    if (wroteSource) cacheSourceDirty = true;
     perfDirty = true;
     logPerf("persist", performance.now() - t0, "ошибка: " + e.message);
     logCache("PERSIST_ERR", "runs: " + e.message);
@@ -279,9 +321,12 @@ async function getCachedRun(runKey) {
     return null;
   }
 
+  const requestBase = JIRA_BASE;
+  const requestGen = serverGeneration;
   try {
     const t0 = performance.now();
     const stored = await chrome.storage.local.get(runStorageKey(runKey));
+    ensureSameServer(requestGen, requestBase);
     const value = stored[runStorageKey(runKey)];
     if (!value) {
       await dropRun(runKey); // индекс разошёлся с реальностью
@@ -294,6 +339,7 @@ async function getCachedRun(runKey) {
     logCache("LOAD", runKey + " → " + map.size + " results за " + Math.round(ms) + " мс");
     return map;
   } catch (e) {
+    if (e && e.serverChanged) throw e;
     logCache("LOAD_ERR", runKey + ": " + e.message);
     return null;
   }
@@ -303,8 +349,14 @@ async function dropRun(runKey) {
   testRunCache.delete(runKey);
   dirtyRuns.delete(runKey);
   delete testRunIndex[runKey];
+  const empty = !hasAnyCachedData();
+  if (empty) {
+    cacheSourceUrl = null;
+    cacheSourceDirty = false;
+  }
   try {
-    await chrome.storage.local.remove(runStorageKey(runKey));
+    const toRemove = empty ? [runStorageKey(runKey), CACHE_SOURCE_KEY] : [runStorageKey(runKey)];
+    await chrome.storage.local.remove(toRemove);
     await chrome.storage.local.set({ [RUN_INDEX_KEY]: testRunIndex });
   } catch (e) {
     logCache("DROP_ERR", runKey + ": " + e.message);
@@ -332,7 +384,10 @@ async function migrateLegacyRunCache(legacy) {
 async function restoreCaches() {
   const tStart = performance.now();
   try {
-    const data = await chrome.storage.local.get([LEGACY_RUN_CACHE_KEY, RUN_INDEX_KEY, PERF_KEY, "attachmentsCache", "testCaseCache", "testCaseInfoCache", "currentUser"]);
+    const data = await chrome.storage.local.get([
+      LEGACY_RUN_CACHE_KEY, RUN_INDEX_KEY, PERF_KEY, CACHE_SOURCE_KEY,
+      "attachmentsCache", "testCaseCache", "testCaseInfoCache", "currentUser",
+    ]);
     // Статистика переживает выгрузку воркера — иначе панель показывала бы пустоту
     // всякий раз, когда её открывают после паузы в работе
     if (data[PERF_KEY]) {
@@ -340,6 +395,16 @@ async function restoreCaches() {
       perfSince = data[PERF_KEY].since || Date.now();
       if (Array.isArray(data[PERF_KEY].log)) perfLog.push(...data[PERF_KEY].log.slice(-PERF_LOG_MAX));
     }
+    if (data.currentUser) {
+      if (data.currentUser.ts && Date.now() - data.currentUser.ts <= CACHE_TTL) {
+        cachedCurrentUser = data.currentUser.data;
+      } else {
+        await chrome.storage.local.remove("currentUser");
+      }
+    }
+    cacheSourceUrl = (data[CACHE_SOURCE_KEY] && data[CACHE_SOURCE_KEY].jiraUrl)
+      || (cachedCurrentUser && data.currentUser && data.currentUser.jiraUrl)
+      || null;
     if (data[LEGACY_RUN_CACHE_KEY] || data[RUN_INDEX_KEY] || data.attachmentsCache || data.testCaseCache || data.testCaseInfoCache) {
       const now = Date.now();
       let expired = 0;
@@ -381,9 +446,6 @@ async function restoreCaches() {
           }
         }
       }
-      if (data.currentUser && data.currentUser.ts && now - data.currentUser.ts <= CACHE_TTL) {
-        cachedCurrentUser = data.currentUser.data;
-      }
       logCache("RESTORE", "testRuns в индексе: " + Object.keys(testRunIndex).length + ", attachments: " + attachmentsCache.size + ", testCases: " + testCaseCache.size + ", testCaseInfo: " + testCaseInfoCache.size + ", expired: " + expired);
       // Разложить старый единый ключ по отдельным — единожды, после обновления расширения
       if (data[LEGACY_RUN_CACHE_KEY]) {
@@ -399,6 +461,10 @@ async function restoreCaches() {
     } else {
       logCache("RESTORE", "storage empty");
     }
+    if (!hasAnyCachedData() && data[CACHE_SOURCE_KEY]) {
+      cacheSourceUrl = null;
+      await chrome.storage.local.remove(CACHE_SOURCE_KEY);
+    }
     // Ради этого замера всё и затевалось: раньше здесь читались и парсились все прогоны
     logPerf("startup", performance.now() - tStart, "индекс: " + Object.keys(testRunIndex).length + " прогонов");
   } catch (e) {
@@ -407,15 +473,24 @@ async function restoreCaches() {
   }
 }
 
-async function loadSettings() {
+async function loadSettings({ allowServerReset = false, prevJiraUrl = "" } = {}) {
+  const prevBase = JIRA_BASE;
   const data = await chrome.storage.local.get("settings");
-  if (data.settings && data.settings.jiraUrl) {
-    JIRA_BASE = data.settings.jiraUrl;
+  const nextBase = (data.settings && data.settings.jiraUrl) ? data.settings.jiraUrl : "";
+  JIRA_BASE = nextBase;
+
+  // Сбрасываем кэш и in-flight до await регистрации скриптов, чтобы между сменой
+  // JIRA_BASE и очисткой памяти не было окна, в котором старые данные отдадутся под новым URL
+  const sourceBase = cacheSourceUrl || prevJiraUrl || prevBase;
+  if (allowServerReset && sourceBase && sourceBase !== JIRA_BASE) {
+    await clearAllCaches();
+  }
+
+  if (JIRA_BASE) {
     logCache("SETTINGS", "jiraUrl=" + JIRA_BASE);
     await registerContentScript(data.settings.confluenceUrl);
-    await registerJiraContentScript(data.settings.jiraUrl);
+    await registerJiraContentScript(JIRA_BASE);
   } else {
-    JIRA_BASE = "";
     logCache("SETTINGS", "not configured");
   }
 }
@@ -616,13 +691,18 @@ async function registerContentScript(confluenceUrl) {
   }
 }
 
+function jiraScriptMatchPattern(jiraUrl) {
+  const url = new URL(jiraUrl);
+  const basePath = url.pathname.replace(/\/+$/, "");
+  return url.origin + basePath + "/secure/Tests.jspa*";
+}
+
 async function registerJiraContentScript(jiraUrl) {
   if (!jiraUrl) return;
 
   let matchPattern;
   try {
-    const url = new URL(jiraUrl);
-    matchPattern = url.origin + "/secure/Tests.jspa*";
+    matchPattern = jiraScriptMatchPattern(jiraUrl);
   } catch (e) {
     logCache("REGISTER_ERR", "bad jiraUrl: " + e.message);
     return;
@@ -650,7 +730,7 @@ async function registerJiraContentScript(jiraUrl) {
   }
 }
 
-const initReady = Promise.all([restoreCaches(), loadSettings()]);
+const initReady = restoreCaches().then(() => loadSettings({ allowServerReset: true }));
 
 // Создание alarm для периодической проверки версий (каждые 24 часа)
 chrome.alarms.get(VERSION_CHECK_ALARM, (alarm) => {
@@ -696,6 +776,14 @@ function ensureConfigured() {
   }
 }
 
+function ensureSameServer(requestGen, requestBase) {
+  if (requestGen !== serverGeneration || requestBase !== JIRA_BASE) {
+    const err = new Error("Кэш или настройки Jira изменились во время запроса. Повторите действие.");
+    err.serverChanged = true;
+    throw err;
+  }
+}
+
 function checkAuthResponse(resp, context) {
   if (resp.ok) return;
   if (resp.status === 401 || resp.status === 403) {
@@ -729,8 +817,10 @@ async function fetchTestRunResults(testRunKey) {
   }
 
   logCache("FETCH", testRunKey);
+  const requestBase = JIRA_BASE;
+  const requestGen = serverGeneration;
   const promise = (async () => {
-    const url = `${JIRA_BASE}/rest/atm/1.0/testrun/${testRunKey}/testresults`;
+    const url = `${requestBase}/rest/atm/1.0/testrun/${testRunKey}/testresults`;
     const t0 = performance.now();
     const resp = await fetch(url, { credentials: "include" });
     checkAuthResponse(resp, "Ошибка загрузки результатов");
@@ -741,7 +831,8 @@ async function fetchTestRunResults(testRunKey) {
     const map = new Map(Array.isArray(data) ? data.map((r) => [r.testCaseKey, slimResult(r)]) : []);
     logPerf("fetch", ms, testRunKey + " → " + map.size + " результатов", text.length);
     logCache("FETCHED", testRunKey + " → " + map.size + " results, " + formatKb(text.length) + " за " + Math.round(ms) + " мс");
-    setCache(testRunCache, testRunKey, map);
+    ensureSameServer(requestGen, requestBase);
+    setCache(testRunCache, testRunKey, map, requestBase);
     return map;
   })();
 
@@ -752,7 +843,7 @@ async function fetchTestRunResults(testRunKey) {
     logCache("FETCH_ERR", testRunKey + ": " + err.message);
     throw err;
   } finally {
-    inFlightResults.delete(testRunKey);
+    if (inFlightResults.get(testRunKey) === promise) inFlightResults.delete(testRunKey);
   }
 }
 
@@ -777,26 +868,30 @@ async function fetchAttachments(testResultId) {
     return cached;
   }
 
+  const requestBase = JIRA_BASE;
+  const requestGen = serverGeneration;
   try {
     let raw;
     // Дату загрузки (createdOn) отдаёт только внутреннее API Zephyr. Внимание: там
     // fileName — это UUID файла на диске, настоящее имя лежит в name.
-    const internalUrl = `${JIRA_BASE}/rest/tests/1.0/testresult/${testResultId}?fields=attachments`;
+    const internalUrl = `${requestBase}/rest/tests/1.0/testresult/${testResultId}?fields=attachments`;
     const resp = await fetch(internalUrl, { credentials: "include" });
     // Внутреннее API не документировано и может сломаться после обновления Zephyr —
     // тогда берём публичное, вложения останутся без дат. Истёкшая сессия — ошибка сразу.
     if (resp.status === 401 || resp.status === 403) checkAuthResponse(resp, "");
     if (resp.ok) raw = (await resp.json().catch(() => null))?.attachments;
     if (!Array.isArray(raw)) {
+      ensureSameServer(requestGen, requestBase);
       logCache("ATT_FALLBACK", testResultId + ": internal API " + resp.status);
-      const fallback = await fetch(`${JIRA_BASE}/rest/atm/1.0/testresult/${testResultId}/attachments`, { credentials: "include" });
+      const fallback = await fetch(`${requestBase}/rest/atm/1.0/testresult/${testResultId}/attachments`, { credentials: "include" });
       checkAuthResponse(fallback, "Ошибка загрузки вложений");
       raw = await fallback.json();
     }
 
     const data = (Array.isArray(raw) ? raw : []).map(normalizeAttachment);
     logCache("ATT_FETCHED", testResultId + " → " + data.length + " items");
-    setCache(attachmentsCache, testResultId, data);
+    ensureSameServer(requestGen, requestBase);
+    setCache(attachmentsCache, testResultId, data, requestBase);
     return data;
   } catch (err) {
     logCache("ATT_FETCH_ERR", testResultId + ": " + err.message);
@@ -819,13 +914,16 @@ async function fetchExecutionResult(executionKey) {
   }
 
   logCache("TC_FETCH", executionKey);
+  const requestBase = JIRA_BASE;
+  const requestGen = serverGeneration;
   const promise = (async () => {
-    const url = `${JIRA_BASE}/rest/tests/1.0/testresult/${executionKey}?fields=id,comment,status,traceLinks,testScriptResults(traceLinks),testRun(name)`;
+    const url = `${requestBase}/rest/tests/1.0/testresult/${executionKey}?fields=id,comment,status,traceLinks,testScriptResults(traceLinks),testRun(name)`;
     const resp = await fetch(url, { credentials: "include" });
     checkAuthResponse(resp, "Ошибка загрузки результата выполнения");
     const data = await resp.json();
     logCache("TC_FETCHED", executionKey);
-    setCache(testCaseCache, executionKey, data);
+    ensureSameServer(requestGen, requestBase);
+    setCache(testCaseCache, executionKey, data, requestBase);
     return data;
   })();
 
@@ -836,7 +934,7 @@ async function fetchExecutionResult(executionKey) {
     logCache("TC_FETCH_ERR", executionKey + ": " + err.message);
     throw err;
   } finally {
-    inFlightTestCases.delete(executionKey);
+    if (inFlightTestCases.get(executionKey) === promise) inFlightTestCases.delete(executionKey);
   }
 }
 
@@ -871,15 +969,19 @@ async function fetchIssueInfo(issueId) {
 }
 
 async function handleGetTestCaseResults(testCaseKey, executionKey, includeAttachments) {
+  const requestBase = JIRA_BASE;
+  const requestGen = serverGeneration;
   let result;
   try {
     result = await fetchExecutionResult(executionKey);
   } catch (e) {
+    ensureSameServer(requestGen, requestBase);
     // «Не найдено» — только когда Jira так и ответила. Истёкшую сессию и сбои сети
     // отдаём ошибкой, иначе пользователь видел «результат не найден» вместо «войдите в Jira»
     if (e.status === 404) return { found: false, comment: null, attachments: [], status: null, issueLinks: [] };
     throw e;
   }
+  ensureSameServer(requestGen, requestBase);
 
   let attachments = [];
   if (includeAttachments && result.id) {
@@ -888,6 +990,7 @@ async function handleGetTestCaseResults(testCaseKey, executionKey, includeAttach
     } catch (e) {
       // Attachments fetch failed, return result without them
     }
+    ensureSameServer(requestGen, requestBase);
   }
 
   let issueLinks = [];
@@ -902,6 +1005,7 @@ async function handleGetTestCaseResults(testCaseKey, executionKey, includeAttach
   } catch (e) {
     // Trace links fetch failed, return result without them
   }
+  ensureSameServer(requestGen, requestBase);
 
   return {
     found: true,
@@ -928,13 +1032,16 @@ async function fetchTestCaseInfo(testCaseKey) {
   }
 
   logCache("TCI_FETCH", testCaseKey);
+  const requestBase = JIRA_BASE;
+  const requestGen = serverGeneration;
   const promise = (async () => {
-    const url = `${JIRA_BASE}/rest/atm/1.0/testcase/${testCaseKey}`;
+    const url = `${requestBase}/rest/atm/1.0/testcase/${testCaseKey}`;
     const resp = await fetch(url, { credentials: "include" });
     checkAuthResponse(resp, "Ошибка загрузки информации о тест-кейсе");
     const data = await resp.json();
     logCache("TCI_FETCHED", testCaseKey);
-    setCache(testCaseInfoCache, testCaseKey, data);
+    ensureSameServer(requestGen, requestBase);
+    setCache(testCaseInfoCache, testCaseKey, data, requestBase);
     return data;
   })();
 
@@ -945,8 +1052,30 @@ async function fetchTestCaseInfo(testCaseKey) {
     logCache("TCI_FETCH_ERR", testCaseKey + ": " + err.message);
     throw err;
   } finally {
-    inFlightTestCaseInfo.delete(testCaseKey);
+    if (inFlightTestCaseInfo.get(testCaseKey) === promise) inFlightTestCaseInfo.delete(testCaseKey);
   }
+}
+
+async function clearAllCaches() {
+  logCache("CLEAR", "testRuns: " + Object.keys(testRunIndex).length + ", attachments: " + attachmentsCache.size + ", testCases: " + testCaseCache.size + ", testCaseInfo: " + testCaseInfoCache.size);
+  cancelPendingPersists();
+  serverGeneration++;
+  inFlightResults.clear();
+  inFlightTestCases.clear();
+  inFlightTestCaseInfo.clear();
+  // Каждый прогон — свой ключ storage, поэтому список удаляемых строится по индексу
+  const runKeys = Object.keys(testRunIndex).map(runStorageKey);
+  testRunIndex = {};
+  testRunCache.clear();
+  attachmentsCache.clear();
+  testCaseCache.clear();
+  testCaseInfoCache.clear();
+  cachedCurrentUser = null;
+  cacheSourceUrl = null;
+  await chrome.storage.local.remove([
+    ...runKeys, RUN_INDEX_KEY, LEGACY_RUN_CACHE_KEY, CACHE_SOURCE_KEY,
+    "attachmentsCache", "testCaseCache", "testCaseInfoCache", "currentUser",
+  ]);
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1091,27 +1220,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.action === "clearCache") {
     initReady.then(async () => {
-      logCache("CLEAR", "testRuns: " + Object.keys(testRunIndex).length + ", attachments: " + attachmentsCache.size + ", testCases: " + testCaseCache.size + ", testCaseInfo: " + testCaseInfoCache.size);
-      cancelPendingPersists();
-      // Каждый прогон — свой ключ storage, поэтому список удаляемых строится по индексу
-      const runKeys = Object.keys(testRunIndex).map(runStorageKey);
-      testRunIndex = {};
-      testRunCache.clear();
-      attachmentsCache.clear();
-      testCaseCache.clear();
-      testCaseInfoCache.clear();
-      cachedCurrentUser = null;
-      await chrome.storage.local.remove([
-        ...runKeys, RUN_INDEX_KEY, LEGACY_RUN_CACHE_KEY,
-        "attachmentsCache", "testCaseCache", "testCaseInfoCache", "currentUser",
-      ]);
+      await clearAllCaches();
       sendResponse({ success: true });
     });
     return true;
   }
 
   if (message.action === "settingsUpdated") {
-    loadSettings().then(() => sendResponse({ success: true }));
+    initReady.then(async () => {
+      await loadSettings({ allowServerReset: true, prevJiraUrl: message.prevJiraUrl || "" });
+      sendResponse({ success: true });
+    });
     return true;
   }
 
@@ -1437,16 +1556,29 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
 async function handleGetCurrentUser() {
   ensureConfigured();
   if (cachedCurrentUser) return cachedCurrentUser;
-  const resp = await fetch(JIRA_BASE + "/rest/api/2/myself", { credentials: "include" });
+  const requestBase = JIRA_BASE;
+  const requestGen = serverGeneration;
+  const resp = await fetch(requestBase + "/rest/api/2/myself", { credentials: "include" });
   checkAuthResponse(resp, "Ошибка загрузки пользователя");
   const data = await resp.json();
+  ensureSameServer(requestGen, requestBase);
   cachedCurrentUser = { name: data.name };
-  await chrome.storage.local.set({ currentUser: { data: cachedCurrentUser, ts: Date.now() } });
+  markCacheSource(requestBase);
+  // jiraUrl и cacheSource нужны диагностике в настройках, чтобы заметить кэш от другого сервера
+  const writes = { currentUser: { data: cachedCurrentUser, ts: Date.now(), jiraUrl: requestBase } };
+  if (cacheSourceDirty && cacheSourceUrl) {
+    writes[CACHE_SOURCE_KEY] = { jiraUrl: cacheSourceUrl };
+    cacheSourceDirty = false;
+  }
+  await chrome.storage.local.set(writes);
   return cachedCurrentUser;
 }
 
 async function handleGetTestResult(testRunKey, testCaseKey, includeAttachments) {
+  const requestBase = JIRA_BASE;
+  const requestGen = serverGeneration;
   const results = await fetchTestRunResults(testRunKey);
+  ensureSameServer(requestGen, requestBase);
 
   const result = results.get(testCaseKey);
   if (!result) {
@@ -1460,6 +1592,7 @@ async function handleGetTestResult(testRunKey, testCaseKey, includeAttachments) 
     } catch (e) {
       // Attachments fetch failed, return result without them
     }
+    ensureSameServer(requestGen, requestBase);
   }
 
   return {
