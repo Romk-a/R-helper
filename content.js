@@ -175,6 +175,17 @@
     return null;
   }
 
+  const RHELPER_UI_SELECTOR = ".rhelper-tooltip, .rhelper-dock, .rhelper-overlay, .rhelper-lightbox, .rhelper-color-palette, .rhelper-toast-stack";
+
+  function detectTestCaseLink(target) {
+    const link = target && target.closest ? target.closest("a[href]") : null;
+    if (!link) return null;
+    if (link.closest(RHELPER_UI_SELECTOR)) return null;
+    const text = link.textContent.trim();
+    if (!testCasePrefixRe.test(text)) return null;
+    return { el: link, testCaseKey: text };
+  }
+
   // Активное поведение в редакторе (перехват клика + палитра покраски) для ячеек BT-T…
   // включается только на страницах раздела актуализации, чтобы не мешать редактировать
   // обычные таблицы (например, требования) в других пространствах. Тултип работает везде.
@@ -487,7 +498,7 @@
     return m > 0 ? h + " ч " + m + " мин" : h + " ч";
   }
 
-  function showTestCaseTooltip(cell, testCaseKey) {
+  function showTestCaseTooltip(anchorEl, testCaseKey, { showPainter = true, showName = false } = {}) {
     removeTooltip();
 
     const requestId = ++tooltipRequestId;
@@ -498,7 +509,7 @@
     }).then((resp) => {
       if (requestId !== tooltipRequestId) return;
 
-      const painterBadge = buildCellPainterBadge(cell);
+      const painterBadge = showPainter ? buildCellPainterBadge(anchorEl) : null;
       if ((!resp || resp.error) && !painterBadge) return;
 
       const tooltip = document.createElement("div");
@@ -517,8 +528,21 @@
         errDiv.style.color = "#ff8a80";
         errDiv.textContent = resp?.error || "Не удалось загрузить данные";
         tooltip.appendChild(errDiv);
-        mountTooltip(tooltip, cell);
+        mountTooltip(tooltip, anchorEl);
         return;
+      }
+
+      if (showName && resp.name) {
+        const div = document.createElement("div");
+        div.className = "rhelper-tooltip-field";
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "rhelper-tooltip-field-label";
+        labelSpan.textContent = "Название: ";
+        div.appendChild(labelSpan);
+        const valueSpan = document.createElement("span");
+        valueSpan.textContent = resp.name;
+        div.appendChild(valueSpan);
+        tooltip.appendChild(div);
       }
 
       const fields = [];
@@ -552,7 +576,7 @@
         tooltip.appendChild(emptySpan);
       }
 
-      mountTooltip(tooltip, cell);
+      mountTooltip(tooltip, anchorEl);
     });
   }
 
@@ -970,28 +994,49 @@
   // ===== Event handling =====
 
   function handleMouseOver(e) {
+    if (e.target.closest?.(RHELPER_UI_SELECTOR)) return;
+
     const cell = e.target.closest("td, th");
     const detected = detectCell(cell);
-    if (!detected) return;
+    if (detected) {
+      if (e.relatedTarget && cell.contains(e.relatedTarget)) return;
 
-    currentHighlightedCell = cell;
-    positionHighlightOverlay(cell);
+      if (canPaintDetectedCell(detected)) {
+        currentHighlightedCell = cell;
+        positionHighlightOverlay(cell);
+      }
 
+      tooltipRequestId++;
+      if (hoverTimeout) { clearTimeout(hoverTimeout); hoverTimeout = null; }
+      hoverTimeout = setTimeout(() => {
+        if (detected.type === "testRun") {
+          showTooltip(cell, e);
+        } else {
+          showTestCaseTooltip(cell, detected.testCaseKey, { showName: !isActualizationPage() });
+        }
+      }, R.HOVER_DELAY);
+      return;
+    }
+
+    const tcLink = detectTestCaseLink(e.target);
+    if (!tcLink) return;
+    if (e.relatedTarget && tcLink.el.contains(e.relatedTarget)) return;
+
+    tooltipRequestId++;
     if (hoverTimeout) { clearTimeout(hoverTimeout); hoverTimeout = null; }
     hoverTimeout = setTimeout(() => {
-      if (detected.type === "testRun") {
-        showTooltip(cell, e);
-      } else {
-        showTestCaseTooltip(cell, detected.testCaseKey);
-      }
+      showTestCaseTooltip(tcLink.el, tcLink.testCaseKey, { showPainter: false, showName: true });
     }, R.HOVER_DELAY);
   }
 
   function handleMouseOut(e) {
     const cell = e.target.closest("td, th");
+    if (cell && cell.contains(e.relatedTarget) && detectCell(cell)) return;
     if (cell && currentHighlightedCell === cell) {
       clearCellHighlight();
     }
+    const tcLink = detectTestCaseLink(e.target);
+    if (tcLink && tcLink.el.contains(e.relatedTarget)) return;
     // Don't hide if mouse is moving to/within the tooltip
     if (currentTooltip && currentTooltip.contains(e.relatedTarget)) return;
     if (hoverTimeout) { clearTimeout(hoverTimeout); hoverTimeout = null; }
